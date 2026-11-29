@@ -13,7 +13,10 @@ Bazel builds the same sources and also runs the assurance audits
 -/
 
 package «tls13-lean» where
-  leanOptions := #[⟨`experimental.module, true⟩]
+  -- `backward.do.legacy`: many proofs walk the term that `do` notation
+  -- elaborates to. Lean v4.36.0 defaults to a new `do` elaborator; the legacy
+  -- one is what the nightly pinned for Bazel uses, and what the proofs follow.
+  leanOptions := #[⟨`experimental.module, true⟩, ⟨`backward.do.legacy, true⟩]
 
 /-! ## HACL* -/
 

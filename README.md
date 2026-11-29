@@ -647,12 +647,17 @@ lake test         # builds and runs the twelve test executables
 audits (`lean_assurance_test` is a `rules_lean` rule) and the manual external
 interop gate. Lake has been run on x86-64 Linux.
 
-The checked-in `lean-toolchain` selects `nightly-2026-04-25`, whose upstream
-commit (`24bef91f9a20a45f074729e869461d374687de1c`) matches the Nix Lean
-toolchain registered by Bazel. A Lake dependency is compiled with the
-consumer's toolchain, so a consumer must currently use this one. The
-`lean4-nightly` selector spelling is intentional because Lean4IJ maps it
-directly to Elan's on-disk nightly directory.
+The checked-in `lean-toolchain` selects the stable release `v4.36.0`. A Lake
+dependency is compiled with the consumer's toolchain, so a consumer should use
+that release. Bazel still registers the Nix Lean toolchain pinned upstream,
+`nightly-2026-04-25` (commit `24bef91f9a20a45f074729e869461d374687de1c`); the
+sources build on both. Two things keep them compatible:
+
+- `lakefile.lean` sets `backward.do.legacy`. Many proofs walk the term that
+  `do` notation elaborates to, and `v4.36.0` switched to a new `do`
+  elaborator by default; the pinned nightly still uses the legacy one.
+- The proofs keep the `if_pos` / `if_neg` / `if_false` names, which `v4.36.0`
+  deprecates (with warnings) and the pinned nightly has no replacement for.
 
 ## Coverage summary
 
