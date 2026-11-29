@@ -39,6 +39,9 @@ machine-checked, and it matters which is which:
 - The imported **HACL\* C primitives** carry externally machine-verified
   correctness and constant-time proofs. This repository does not re-prove
   them; it binds them across an explicit FFI boundary and trusts them.
+  The one exception is AES-128-GCM (`TLS13.AesGcm`, for the client's
+  `TLS_AES_128_GCM_SHA256`): it is pure Lean, tested against published and
+  OpenSSL vectors but neither proved correct nor constant-time.
 - The **Lean protocol code** carries kernel-checked laws about the
   implementation itself — the record framer (byte conservation,
   fragmentation independence, sequence/nonce injectivity, seal/open

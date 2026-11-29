@@ -31,3 +31,25 @@ jobs:
         run: lake build
       - name: Test
         run: lake test
+      # The Lean server negotiates only ChaCha20-Poly1305, so the client's
+      # AES-128-GCM path is exercised against OpenSSL, with an ECDSA P-256
+      # certificate as the Siemens PLCs present.
+      - name: Client against openssl s_server
+        run: |
+          lake build tls-external-client
+          dir=$(mktemp -d)
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes \
+            -subj /CN=localhost -days 1 -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+          for suite in TLS_AES_128_GCM_SHA256:aes128Gcm TLS_CHACHA20_POLY1305_SHA256:chacha20Poly1305; do
+            for group in X25519 P-256; do
+              openssl s_server -accept 18443 -tls1_3 -ciphersuites "${suite%%:*}" -groups "$group" \
+                -cert "$dir/cert.pem" -key "$dir/key.pem" -rev -quiet > "$dir/server.log" 2>&1 &
+              server=$!
+              sleep 1
+              out=$(timeout 30 .lake/build/bin/tls-external-client 18443)
+              kill "$server"; wait "$server" || true
+              echo "${suite%%:*} $group: $out"
+              grep -q "aead=Tls.Record.Aead.${suite##*:}" <<< "$out"
+              grep -q "REPLY nael-31slt morf olleh" <<< "$out"
+            done
+          done
