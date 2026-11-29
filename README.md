@@ -686,7 +686,7 @@ session to a Siemens S7-1200/1500 PLC with this client, over Lean sockets:
 - **ISO-on-TCP setup:** it sends a COTP Connection Request to `SIMATIC-ROOT-HMI`, then the S7CommPlus InitSSL request.
 - **TLS:** TLS 1.3 runs inside COTP Data units. The PLC certificate is self-signed, so the probe skips chain and hostname validation, though CertificateVerify is still checked. It prints the certificate's SHA-256 so you can compare it by hand.
 - **Check and report:** it sends an S7CommPlus CreateObject, then prints the start of the reply, the negotiated suite and group, whether a HelloRetryRequest happened, and 32 bytes of the `EXPERIMENTAL-probe` exporter.
-- **`--hrr`:** the first ClientHello still lists X25519 and P-256 but sends an empty key_share (`Config.x25519KeyShare := false`, `p256KeyShare := false`). The PLC must then send a HelloRetryRequest, which exercises the client's retry path against a real device.
+- **`--hrr-empty` / `--hrr-p256only`:** the first ClientHello still lists X25519 and P-256 in supported_groups, but its key_share is empty (`Config.x25519KeyShare := false`, `p256KeyShare := false`) or holds only P-256 (`x25519KeyShare := false`). The empty form forces a HelloRetryRequest. The P-256-only form lets the PLC accept P-256 or retry to X25519. Either way it exercises the client's retry path against a real device, and the probe prints `HRR yes, selected <group>, cookie <yes|no>`.
 
 ## Coverage summary
 

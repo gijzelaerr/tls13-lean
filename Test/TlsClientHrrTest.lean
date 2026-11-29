@@ -66,13 +66,13 @@ private def record (message : Handshake.Message) : ByteArray :=
   | .ok bytes => bytes
   | .error _ => .empty
 
-private def startClient (p256 : Bool := true) (x25519Share : Bool := true) :
-    IO (Client.State × Handshake.Message) := do
+private def startClient (p256 : Bool := true) (x25519Share : Bool := true)
+    (p256Share : Bool := false) : IO (Client.State × Handshake.Message) := do
   match Client.start {
       clientRandom := fill 32 0x51
       x25519Private := fill 32 0x52
       p256Private := if p256 then some p256Private else none
-      p256KeyShare := false
+      p256KeyShare := p256Share
       x25519KeyShare := x25519Share
       legacySessionId := sessionId
       serverName := some "plc.example" } with
@@ -216,9 +216,32 @@ private def emptyShareRetry : IO Unit := do
       | .ok () => pure ()
       | .error error => throw (IO.userError s!"server refuses the retry to {groupId}: {error}")
 
+/-- With only the P-256 share in the first flight (X25519 advertised), a retry
+to X25519 yields a second ClientHello with the X25519 share; a retry to the
+already-shared P-256 is refused. -/
+private def p256OnlyRetry : IO Unit := do
+  let (state, ch1Message) ← startClient (x25519Share := false) (p256Share := true)
+  let ch1 ← parseHello ch1Message
+  check "first ClientHello is not P-256-only"
+    (ch1.keyShares.map (·.group) == #[.secp256r1] &&
+      ch1.supportedGroups == #[.x25519, .secp256r1])
+  expectError "retry to the already-shared P-256"
+    (Client.feed state (record (hrrMessage 0x0017))) isIllegal
+  match Client.feed state (record (hrrMessage 0x001d)) with
+  | .error error => throw (IO.userError s!"retry to X25519 after a P-256-only flight: {error}")
+  | .ok output =>
+    let ch2 ← parseHello (← onlyMessage output.wireBytes)
+    check "second ClientHello is not the X25519 share"
+      (ch2.keyShares.size == 1 && ch2.keyShares[0]!.group == .x25519 &&
+        ch2.keyShares[0]!.keyExchange == HaclStar.X25519.base (fill 32 0x52))
+    match Server.checkRetryClientHello ch1 ch2 .x25519 with
+    | .ok () => pure ()
+    | .error error => throw (IO.userError s!"server refuses the retry to X25519: {error}")
+
 def main : IO Unit := do
   retryToP256
   cookieEcho
   refusals
   emptyShareRetry
+  p256OnlyRetry
   IO.println "client HelloRetryRequest: retry, cookie echo and refusals passed"
