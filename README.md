@@ -10,7 +10,6 @@
 > ChaCha20-Poly1305):
 >
 > - `TLS_AES_256_GCM_SHA384`, possibly (the client already offers `TLS_AES_128_GCM_SHA256`);
-> - the RFC 8446 exporter;
 > - client-side HelloRetryRequest processing.
 >
 > The status badges below still point at the archived original.
@@ -167,10 +166,15 @@ laws then prove the implementation computes it. Read the fine print:
   the opaque primitive computes the right bytes; a vector cannot say the tree
   has the right shape. **If a theorem and a known-answer test ever disagree, the
   test wins and the specification is what is wrong.**
+- The client's exporter master secret is refined too:
+  `Tls.Client.completeServerHandshake_exporterMasterSecret` says it is `exp master`
+  of the Main Secret over ClientHello…server Finished. The §7.5 `TLS-Exporter`
+  step on top of it (`TLS13.KeySchedule.exporter`, under a caller-chosen label)
+  is checked against OpenSSL's `SSL_export_keying_material`, not proved.
 - Not covered: the PSK/early-data branches (`ext binder`, `res binder`,
-  `c e traffic`, `e exp master`) and the exporter/resumption outputs
-  (`exp master`, `res master`) are in the specification but this implementation
-  does not compute them, so there is nothing to refine — see
+  `c e traffic`, `e exp master`), the resumption output (`res master`), and the
+  server's exporter are in the specification but this implementation does not
+  compute them, so there is nothing to refine — see
   [Protocol scope](#protocol-scope).
 
 What is **not** claimed: no security proof of the handshake or state machines,
@@ -404,7 +408,7 @@ Implemented and negotiated:
 Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
-0-RTT, the exporter and resumption secrets, post-handshake client authentication,
+0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
 AES-GCM on the server side, AES-256-GCM, client-side HelloRetryRequest processing, and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
@@ -575,7 +579,7 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs twelve hermetic, offline suites plus the three assurance
+`bazel test //...` runs thirteen hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
@@ -584,6 +588,7 @@ audits above:
 | `tls_handshake_test` | Wire codecs against a GREASE-laden, fragmented, reordered ClientHello; record reassembly across TCP boundaries; missing-extension and duplicate-extension alerts; the full HelloRetryRequest flow |
 | `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it, under both AEADs |
 | `aes_gcm_test` | AES-128-GCM: the FIPS 197 C.1 block, the AES-128 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
+| `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
@@ -640,7 +645,7 @@ them into every executable as the `haclstar` `extern_lib`:
 
 ```sh
 lake build        # the Tls library and everything it imports
-lake test         # builds and runs the twelve test executables
+lake test         # builds and runs the thirteen test executables
 ```
 
 `lake test` runs the same suites as `bazel test //...` except the assurance
@@ -675,7 +680,7 @@ transitions, and key-schedule refinement through
 The proof boundary excludes a server `feed`-level key-schedule statement and a
 single client whole-handshake law joining
 `acceptServerHello_keySchedule` with `feed_keySchedule`. The §7.1 branches
-without executable support (PSK binders, early data, exporter and resumption
-secrets) have a specification but no refinement. No security argument is
+without executable support (PSK binders, early data, the resumption secret)
+have a specification but no refinement. No security argument is
 claimed for confidentiality, authentication, or the handshake as a
 cryptographic protocol.

@@ -33,7 +33,9 @@ jobs:
         run: lake test
       # The Lean server negotiates only ChaCha20-Poly1305, so the client's
       # AES-128-GCM path is exercised against OpenSSL, with an ECDSA P-256
-      # certificate as the Siemens PLCs present.
+      # certificate as the Siemens PLCs present. The server also prints its
+      # SSL_export_keying_material output for the label the client exports,
+      # and sends one line from stdin as its reply.
       - name: Client against openssl s_server
         run: |
           lake build tls-external-client
@@ -42,14 +44,22 @@ jobs:
             -subj /CN=localhost -days 1 -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
           for suite in TLS_AES_128_GCM_SHA256:aes128Gcm TLS_CHACHA20_POLY1305_SHA256:chacha20Poly1305; do
             for group in X25519 P-256; do
-              openssl s_server -accept 18443 -tls1_3 -ciphersuites "${suite%%:*}" -groups "$group" \
-                -cert "$dir/cert.pem" -key "$dir/key.pem" -rev -quiet > "$dir/server.log" 2>&1 &
+              (sleep 3; echo "pong from openssl"; sleep 5) | openssl s_server -accept 18443 -tls1_3 \
+                -ciphersuites "${suite%%:*}" -groups "$group" -cert "$dir/cert.pem" -key "$dir/key.pem" \
+                -keymatexport EXPORTER-tls13-lean-test -keymatexportlen 32 > "$dir/server.log" 2>&1 &
               server=$!
               sleep 1
               out=$(timeout 30 .lake/build/bin/tls-external-client 18443)
-              kill "$server"; wait "$server" || true
+              sleep 1
+              kill "$server" 2>/dev/null || true; wait "$server" || true
               echo "${suite%%:*} $group: $out"
               grep -q "aead=Tls.Record.Aead.${suite##*:}" <<< "$out"
-              grep -q "REPLY nael-31slt morf olleh" <<< "$out"
+              grep -q "REPLY pong from openssl" <<< "$out"
+              grep -q "hello from tls13-lean" "$dir/server.log"
+              # RFC 8446 exporter against the server's SSL_export_keying_material.
+              expected=$(sed -n 's/.*Keying material: *//p' "$dir/server.log" | tr 'A-F' 'a-f')
+              echo "server exporter: $expected"
+              test "${#expected}" -eq 64
+              grep -qx "EXPORTER $expected" <<< "$out"
             done
           done

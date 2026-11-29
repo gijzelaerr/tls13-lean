@@ -1,4 +1,5 @@
 import Std.Async.TCP
+import HaclStar.Hex
 import Tls.Client
 
 /-!
@@ -7,12 +8,14 @@ interoperability checks against an independent TLS 1.3 server. With OpenSSL:
 
 ```
 openssl s_server -accept 8443 -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 \
-  -cert cert.pem -key key.pem -rev
+  -cert cert.pem -key key.pem
 lake exe tls-external-client 8443
 ```
 
-It completes the handshake, sends one line, prints the server's reply and the
-negotiated record AEAD, and sends close_notify. The server certificate is not
+It completes the handshake, prints the negotiated record AEAD and 32 bytes of
+the RFC 8446 exporter for the label `EXPORTER-tls13-lean-test` (compare with
+`openssl s_server ... -keymatexport EXPORTER-tls13-lean-test -keymatexportlen 32`),
+sends one line, prints the server's reply, and sends close_notify. The server certificate is not
 validated (no `peerAuth`), but its CertificateVerify signature is. The
 ephemeral scalars are fixed test values: never use this against a real peer.
 -/
@@ -57,6 +60,9 @@ def main (args : List String) : IO Unit := do
   sendBytes socket output.wireBytes
   let (state, _) ← pump socket output.state .empty fun state _ => state.connected
   IO.println s!"CONNECTED aead={repr state.aead}"
+  match Client.exportKeyingMaterial state "EXPORTER-tls13-lean-test" 32 with
+  | .ok material => IO.println s!"EXPORTER {HaclStar.Hex.encode material}"
+  | .error error => throw (IO.userError s!"TLS exporter: {error}")
   let line := "hello from tls13-lean\n".toUTF8
   let state ← match Client.sealApplication state line with
     | .ok output => sendBytes socket output.wireBytes; pure output.state

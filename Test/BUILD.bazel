@@ -22,6 +22,18 @@ lean_test(
     ],
 )
 
+# RFC 8446 §7.5 exporter against OpenSSL's SSL_export_keying_material.
+lean_test(
+    name = "exporter_test",
+    srcs = ["ExporterTest.lean"],
+    data = glob(["Fixtures/Exporter/*.txt"]),
+    deps = [
+        "//HaclStar:haclstar",
+        "//TLS13:tls13",
+        "//Tls:tls",
+    ],
+)
+
 # End-to-end validation of the FFI pipeline: exercises every HACL* binding with
 # published RFC vectors where available, plus sign/verify roundtrips, tamper
 # checks, and boundary rejection; it checks the TLS 1.3 key schedule against
