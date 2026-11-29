@@ -12,6 +12,9 @@ openssl s_server -accept 8443 -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 \
 lake exe tls-external-client 8443
 ```
 
+With `--p256-retry` the client advertises P-256 without a first-flight share,
+so a P-256-only server (`-groups P-256`) must answer with a HelloRetryRequest.
+
 It completes the handshake, prints the negotiated record AEAD and 32 bytes of
 the RFC 8446 exporter for the label `EXPORTER-tls13-lean-test` (compare with
 `openssl s_server ... -keymatexport EXPORTER-tls13-lean-test -keymatexportlen 32`),
@@ -52,6 +55,7 @@ def main (args : List String) : IO Unit := do
       clientRandom := fill 32 0x51
       x25519Private := fill 32 0x52
       p256Private := some (fill 32 0x53)
+      p256KeyShare := !args.contains "--p256-retry"
       serverName := some "localhost" } with
     | .ok output => pure output
     | .error error => throw (IO.userError s!"TLS client start: {error}")
@@ -59,7 +63,7 @@ def main (args : List String) : IO Unit := do
   (socket.connect (.v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := port.toUInt16 })).block
   sendBytes socket output.wireBytes
   let (state, _) ← pump socket output.state .empty fun state _ => state.connected
-  IO.println s!"CONNECTED aead={repr state.aead}"
+  IO.println s!"CONNECTED aead={repr state.aead} hrr={state.helloRetried}"
   match Client.exportKeyingMaterial state "EXPORTER-tls13-lean-test" 32 with
   | .ok material => IO.println s!"EXPORTER {HaclStar.Hex.encode material}"
   | .error error => throw (IO.userError s!"TLS exporter: {error}")

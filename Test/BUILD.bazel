@@ -22,6 +22,14 @@ lean_test(
     ],
 )
 
+# Client-side HelloRetryRequest: the second ClientHello, the message_hash
+# transcript, cookie echo, and the RFC 8446 §4.1.4 refusals.
+lean_test(
+    name = "tls_client_hrr_test",
+    srcs = ["TlsClientHrrTest.lean"],
+    deps = ["//Tls:tls"],
+)
+
 # RFC 8446 §7.5 exporter against OpenSSL's SSL_export_keying_material.
 lean_test(
     name = "exporter_test",

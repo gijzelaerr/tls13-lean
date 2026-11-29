@@ -456,6 +456,9 @@ structure ClientHelloConfig where
   legacySessionId : ByteArray := ByteArray.empty
   /-- ALPN protocols to offer, in client preference order (empty omits ALPN). -/
   alpnProtocols : Array String := #[]
+  /-- Advertise P-256 in supported_groups even without a P-256 share, so that a
+  server that wants P-256 answers with a HelloRetryRequest. -/
+  p256Advertised : Bool := false
   deriving Inhabited
 
 /-- Encode a client ALPN offer: a ProtocolNameList of length-prefixed names. -/
@@ -546,12 +549,65 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
     throw s!"legacy session id exceeds 32 bytes ({cfg.legacySessionId.size})"
 
   let mut extensions := ← supportedVersionsClientExtension
-  extensions := extensions ++ (← supportedGroupsClientExtension cfg.p256PublicKey.isSome)
+  extensions := extensions ++
+    (← supportedGroupsClientExtension (cfg.p256PublicKey.isSome || cfg.p256Advertised))
   extensions := extensions ++ (← signatureAlgorithmsClientExtension)
   extensions := extensions ++
     (← keyShareClientExtension cfg.x25519PublicKey cfg.p256PublicKey)
   extensions := extensions ++ (← serverNameExtensionBytes cfg.serverName)
   extensions := extensions ++ (← alpnExtensionBytes cfg.alpnProtocols)
+
+  let mut body := appendUInt16 ByteArray.empty legacyTls12Version
+  body := body ++ cfg.random
+  body := body ++ (← encodeVector8 cfg.legacySessionId)
+  body := body ++ (← encodeVector16 (appendUInt16
+    (appendUInt16 ByteArray.empty tlsAes128GcmSha256) tlsChaCha20Poly1305Sha256))
+  body := body ++ (← encodeVector8 (ByteArray.empty.push 0))
+  body := body ++ (← encodeVector16 extensions)
+  frame clientHelloType body
+
+/-- The key_share extension of a second ClientHello: the single share the
+HelloRetryRequest asked for. -/
+private def retryKeyShareExtension (group : NamedGroup) (publicKey : ByteArray) :
+    Except String ByteArray := do
+  encodeExtension keyShareExtension
+    (← encodeVector16 (appendUInt16 ByteArray.empty group.toUInt16 ++
+      (← encodeVector16 publicKey)))
+
+/-- The cookie extension to echo, or nothing. `cookie` is the HelloRetryRequest's
+cookie extension data (`opaque cookie<1..2^16-1>`, with its length), echoed
+verbatim. -/
+private def cookieExtensionBytes : Option ByteArray → Except String ByteArray
+  | none => pure ByteArray.empty
+  | some data => encodeExtension cookieExtension data
+
+/--
+Encode the second ClientHello of RFC 8446 §4.1.2 after a HelloRetryRequest. It
+repeats the first ClientHello (`cfg`: random, legacy session id, cipher suites,
+supported groups, signature algorithms, SNI, ALPN) except that key_share
+carries only the share for `group`, and the HelloRetryRequest's cookie, if
+any, is echoed.
+-/
+def encodeRetryClientHello (cfg : ClientHelloConfig) (group : NamedGroup)
+    (publicKey : ByteArray) (cookie : Option ByteArray) : Except String Message := do
+  unless cfg.random.size == 32 do
+    throw s!"ClientHello random must be 32 bytes, got {cfg.random.size}"
+  match group with
+  | .x25519 =>
+    unless publicKey.size == 32 do
+      throw s!"x25519 public key must be 32 bytes, got {publicKey.size}"
+  | .secp256r1 => checkP256PublicKey (some publicKey)
+  if cfg.legacySessionId.size > 32 then
+    throw s!"legacy session id exceeds 32 bytes ({cfg.legacySessionId.size})"
+
+  let mut extensions := ← supportedVersionsClientExtension
+  extensions := extensions ++
+    (← supportedGroupsClientExtension (cfg.p256PublicKey.isSome || cfg.p256Advertised))
+  extensions := extensions ++ (← signatureAlgorithmsClientExtension)
+  extensions := extensions ++ (← retryKeyShareExtension group publicKey)
+  extensions := extensions ++ (← serverNameExtensionBytes cfg.serverName)
+  extensions := extensions ++ (← alpnExtensionBytes cfg.alpnProtocols)
+  extensions := extensions ++ (← cookieExtensionBytes cookie)
 
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random

@@ -9,8 +9,7 @@
 > TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
 > ChaCha20-Poly1305):
 >
-> - `TLS_AES_256_GCM_SHA384`, possibly (the client already offers `TLS_AES_128_GCM_SHA256`);
-> - client-side HelloRetryRequest processing.
+> - `TLS_AES_256_GCM_SHA384`, possibly (the client already offers `TLS_AES_128_GCM_SHA256`).
 >
 > The status badges below still point at the archived original.
 
@@ -387,7 +386,17 @@ Implemented and negotiated:
 - **Extensions**: server_name, supported_groups, signature_algorithms, ALPN,
   supported_versions, key_share; the server performs HelloRetryRequest with
   the synthetic `message_hash` transcript and strict second-ClientHello
-  checks.
+  checks. The client processes one HelloRetryRequest
+  (`Tls.Client.acceptHelloRetryRequest`). It must name a cipher suite the client
+  offered, and a group the client advertised but sent no share for. It may
+  carry only supported_versions, key_share and cookie, and its cookie is echoed.
+  The client then sends a second ClientHello with that one share and switches to
+  the `message_hash(ClientHello1) ‖ HelloRetryRequest ‖ ClientHello2`
+  transcript. The ServerHello that follows must keep the retry's suite and
+  group. A retry is only possible when `Config.p256KeyShare := false`, which
+  advertises P-256 without a first-flight share; otherwise the client shares
+  every group it advertises, and a conforming server cannot retry.
+  `acceptHelloRetryRequest_frame` proves the retry installs no keys.
 - **Post-handshake core**: both roles receive KeyUpdate, advance the read
   epoch, and, while the local write side remains open, answer
   `update_requested` under the old write epoch before advancing it. Responses
@@ -409,7 +418,7 @@ Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
 0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
-AES-GCM on the server side, AES-256-GCM, client-side HelloRetryRequest processing, and post-quantum
+AES-GCM on the server side, AES-256-GCM, a cookie-only HelloRetryRequest (one without key_share), and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
 *negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 +
@@ -579,7 +588,7 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs thirteen hermetic, offline suites plus the three assurance
+`bazel test //...` runs fourteen hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
@@ -589,6 +598,7 @@ audits above:
 | `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it, under both AEADs |
 | `aes_gcm_test` | AES-128-GCM: the FIPS 197 C.1 block, the AES-128 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
 | `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
+| `tls_client_hrr_test` | Client HelloRetryRequest: the second ClientHello carries exactly the requested P-256 share and passes the server's strict retry checks; the `message_hash` transcript; cookie echo; refusal of a second HRR, an already-shared or unoffered group, an unoffered suite, a changed session id, an unoffered extension and a malformed cookie; and a following ServerHello that changes group or suite |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
@@ -645,7 +655,7 @@ them into every executable as the `haclstar` `extern_lib`:
 
 ```sh
 lake build        # the Tls library and everything it imports
-lake test         # builds and runs the thirteen test executables
+lake test         # builds and runs the fourteen test executables
 ```
 
 `lake test` runs the same suites as `bazel test //...` except the assurance

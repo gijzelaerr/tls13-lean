@@ -45,6 +45,11 @@ structure Config where
   present, the ClientHello sends both X25519 and P-256 shares so pre-18
   PostgreSQL defaults need no HRR. -/
   p256Private : Option ByteArray := none
+  /-- With `p256Private`, whether the first ClientHello carries the P-256 share.
+  When false, P-256 is only advertised in supported_groups, and its share is
+  sent in a second ClientHello if the server asks for it with a
+  HelloRetryRequest. -/
+  p256KeyShare : Bool := true
   legacySessionId : ByteArray := ByteArray.empty
   serverName : Option String := none
   /-- ALPN protocols to offer, in preference order (empty omits ALPN). -/
@@ -105,6 +110,7 @@ inductive Error where
   | notConnected (phase : Phase)
   | connectionClosed
   | invalidExporterRequest (message : String)
+  | unsupportedExtension (extensionType : UInt16)
   | internalState (message : String)
   deriving Repr, Inhabited
 
@@ -152,6 +158,8 @@ def render : Error → String
       s!"TLS connection is not ready for application data (waiting for {phase.render})"
   | .connectionClosed => "TLS connection is closed"
   | .invalidExporterRequest message => s!"invalid TLS exporter request: {message}"
+  | .unsupportedExtension extensionType =>
+      s!"server sent extension {extensionType} that the client did not offer"
   | .internalState message => s!"invalid internal TLS client state: {message}"
 
 /-- Fatal TLS alert description associated with a locally detected handshake
@@ -171,6 +179,7 @@ def fatalAlertDescription? : Error → Option UInt8
   | .invalidAlertLength 0 => some 10
   | .invalidAlertLength _ => some 50
   | .keyExchangeFailed => some 47
+  | .unsupportedExtension _ => some 110
   | _ => none
 
 end Error
@@ -201,6 +210,14 @@ structure State where
   offeredCipherSuites : Array UInt16 := #[]
   /-- Key-share groups actually sent in this connection's ClientHello. -/
   offeredKeyShareGroups : Array Handshake.NamedGroup := #[]
+  /-- Groups in the ClientHello's supported_groups: the key-share groups plus
+  any advertised without a first-flight share. -/
+  advertisedGroups : Array Handshake.NamedGroup := #[]
+  /-- The first ClientHello's inputs, kept until the ServerHello to build a
+  second ClientHello after a HelloRetryRequest. -/
+  clientHelloConfig? : Option Handshake.ClientHelloConfig := none
+  /-- Whether the server sent a HelloRetryRequest (at most one is accepted). -/
+  helloRetried : Bool := false
   /-- ALPN protocol IDs advertised by this connection's ClientHello. -/
   offeredAlpnProtocols : Array String := #[]
   identity : Option Identity := none
@@ -402,14 +419,17 @@ def start (config : Config) : Except Error Output := do
       unless publicKey.size == 65 && publicKey.get! 0 == 4 do
         throw (.internalState "P-256 returned a malformed public key")
       pure (some publicKey)
-  let hello ← liftHandshake <| Handshake.encodeClientHello {
+  let shareP256 := config.p256KeyShare && p256PublicKey.isSome
+  let helloConfig : Handshake.ClientHelloConfig := {
     random := config.clientRandom
     x25519PublicKey := publicKey
-    p256PublicKey
+    p256PublicKey := if shareP256 then p256PublicKey else none
     serverName := config.serverName
     legacySessionId := config.legacySessionId
     alpnProtocols := config.alpnProtocols
+    p256Advertised := p256PublicKey.isSome
   }
+  let hello ← liftHandshake <| Handshake.encodeClientHello helloConfig
   let wireBytes ← liftRecord <| Record.encodePlaintext .handshake hello.encoded
   let state : State := {
     phase := .waitingServerHello
@@ -419,11 +439,10 @@ def start (config : Config) : Except Error Output := do
     legacySessionId := config.legacySessionId
     offeredCipherSuites :=
       #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
-    offeredKeyShareGroups :=
-      if config.p256Private.isSome then
-        #[.x25519, .secp256r1]
-      else
-        #[.x25519]
+    offeredKeyShareGroups := if shareP256 then #[.x25519, .secp256r1] else #[.x25519]
+    advertisedGroups :=
+      if config.p256Private.isSome then #[.x25519, .secp256r1] else #[.x25519]
+    clientHelloConfig? := some helloConfig
     offeredAlpnProtocols := config.alpnProtocols
     identity := config.identity
     peerAuth := config.peerAuth
@@ -507,16 +526,96 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
     writeKeys? := some writeKeys
   }
 
+/-- The HelloRetryRequest extensions a client may receive (RFC 8446 §4.1.4):
+supported_versions and key_share, which the client offered, and cookie. -/
+private def hrrExtensionAllowed (extensionType : UInt16) : Bool :=
+  extensionType == Handshake.supportedVersionsExtension ||
+    extensionType == Handshake.keyShareExtension ||
+    extensionType == Handshake.cookieExtension
+
+/-- The checks RFC 8446 §4.1.4 puts on a HelloRetryRequest, returning the
+cookie extension data to echo, if any. Factored out so `acceptHelloRetryRequest`
+stays a short chain of binds. -/
+private def checkHelloRetryRequest (state : State) (hrr : Handshake.HelloRetryRequest) :
+    Except Error (Option ByteArray) := do
+  if state.helloRetried then
+    throw (.unexpectedHandshake state.phase Handshake.serverHelloType)
+  unless hrr.legacySessionIdEcho == state.legacySessionId do
+    throw (.illegalParameter
+      "HelloRetryRequest legacy_session_id_echo does not match ClientHello")
+  unless state.offeredCipherSuites.contains hrr.cipherSuite do
+    throw (.illegalParameter
+      s!"HelloRetryRequest selected cipher suite {hrr.cipherSuite} that the client did not offer")
+  for ext in hrr.extensions do
+    unless hrrExtensionAllowed ext.extensionType do
+      throw (.unsupportedExtension ext.extensionType)
+  -- The selected group must be one the client advertised but sent no share
+  -- for; otherwise the retry would change nothing (RFC 8446 §4.1.4).
+  unless state.advertisedGroups.contains hrr.selectedGroup do
+    throw (.illegalParameter
+      s!"HelloRetryRequest selected group {hrr.selectedGroup.toUInt16} that the client did not offer")
+  if state.offeredKeyShareGroups.contains hrr.selectedGroup then
+    throw (.illegalParameter
+      s!"HelloRetryRequest selected group {hrr.selectedGroup.toUInt16}, which already had a key share")
+  match hrr.extensions.find? (·.extensionType == Handshake.cookieExtension) with
+  | none => pure none
+  | some ext =>
+    -- `opaque cookie<1..2^16-1>`: a nonempty vector filling the extension.
+    unless ext.data.size ≥ 3 &&
+        (ext.data.get! 0).toNat * 256 + (ext.data.get! 1).toNat + 2 == ext.data.size do
+      throw (.handshakeCodec "malformed HelloRetryRequest cookie")
+    pure (some ext.data)
+
+/-- The client's public key share for `group`. -/
+private def publicShare (state : State) : Handshake.NamedGroup → Except Error ByteArray
+  | .x25519 => pure (HaclStar.X25519.base state.x25519Private)
+  | .secp256r1 => do
+    let some privateKey := state.p256Private
+      | throw (.illegalParameter "server asked for P-256 without a client P-256 key")
+    let some publicKey := HaclStar.P256.publicKey privateKey
+      | throw (.invalidPrivateKey .secp256r1)
+    pure publicKey
+
+/-- Accept a HelloRetryRequest (RFC 8446 §4.1.4) and answer with the second
+ClientHello. The transcript becomes `message_hash(ClientHello1) ‖
+HelloRetryRequest ‖ ClientHello2` (§4.4.1), and the next ServerHello must
+select the retry's cipher suite and group: `offeredCipherSuites` and
+`offeredKeyShareGroups` narrow to them, so `checkServerHello` enforces it. No
+keys exist yet. -/
+def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
+    Except Error (State × ByteArray) := do
+  unless state.phase == .waitingServerHello do
+    throw (.unexpectedHandshake state.phase message.msgType)
+  let hrr ← liftHandshake (Handshake.parseHelloRetryRequest message)
+  let cookie ← checkHelloRetryRequest state hrr
+  let some helloConfig := state.clientHelloConfig?
+    | throw (.internalState "no ClientHello to retry")
+  let publicKey ← publicShare state hrr.selectedGroup
+  let retry ← liftHandshake
+    (Handshake.encodeRetryClientHello helloConfig hrr.selectedGroup publicKey cookie)
+  let messageHash ← liftHandshake
+    (Handshake.frame Handshake.messageHashType (HaclStar.sha256 state.transcript))
+  let wireBytes ← liftRecord (Record.encodePlaintext .handshake retry.encoded)
+  pure ({ state with
+    transcript := messageHash.encoded ++ message.encoded ++ retry.encoded
+    helloRetried := true
+    offeredCipherSuites := #[hrr.cipherSuite]
+    offeredKeyShareGroups := #[hrr.selectedGroup] }, wireBytes)
+
 private def feedPlaintextHandshake (state : State) (fragment : ByteArray) :
-    Except Error State := do
+    Except Error (State × ByteArray) := do
   if fragment.isEmpty then
     throw (.unexpectedRecord state.phase .handshake)
   let buffered := state.handshakeBuffered ++ fragment
   let some (message, rest) ← takeHandshake? buffered
-    | pure { state with handshakeBuffered := buffered }
+    | pure ({ state with handshakeBuffered := buffered }, ByteArray.empty)
   unless rest.isEmpty do
     throw (.unexpectedHandshake .waitingServerHello (rest.get! 0))
-  acceptServerHello { state with handshakeBuffered := ByteArray.empty } message
+  if Handshake.isHelloRetryRequest message then
+    acceptHelloRetryRequest { state with handshakeBuffered := ByteArray.empty } message
+  else
+    pure (← acceptServerHello { state with handshakeBuffered := ByteArray.empty } message,
+      ByteArray.empty)
 
 private def appendTranscript (state : State) (message : Handshake.Message) : State :=
   { state with transcript := state.transcript ++ message.encoded }
@@ -620,6 +719,8 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     legacySessionId := ByteArray.empty
     offeredCipherSuites := #[]
     offeredKeyShareGroups := #[]
+    advertisedGroups := #[]
+    clientHelloConfig? := none
     offeredAlpnProtocols := #[]
     handshakeSecret? := none
     clientHandshakeTrafficSecret? := none
@@ -987,8 +1088,8 @@ private def processRecord (state : State) (record : Record.RawRecord) :
   | .waitingServerHello =>
       match record.contentType with
       | .handshake =>
-          let state ← feedPlaintextHandshake state record.fragment
-          pure (state, ByteArray.empty, ByteArray.empty)
+          let (state, wireBytes) ← feedPlaintextHandshake state record.fragment
+          pure (state, ByteArray.empty, wireBytes)
       | .changeCipherSpec =>
           unless validCompatibilityChangeCipherSpec record.fragment do
             throw .invalidCompatibilityChangeCipherSpec
