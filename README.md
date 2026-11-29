@@ -393,10 +393,14 @@ Implemented and negotiated:
   The client then sends a second ClientHello with that one share and switches to
   the `message_hash(ClientHello1) ‖ HelloRetryRequest ‖ ClientHello2`
   transcript. The ServerHello that follows must keep the retry's suite and
-  group. A retry is only possible when `Config.p256KeyShare := false`, which
-  advertises P-256 without a first-flight share; otherwise the client shares
-  every group it advertises, and a conforming server cannot retry.
-  `acceptHelloRetryRequest_frame` proves the retry installs no keys.
+  group. A server can ask for a group only when the first flight left it out
+  (`Config.p256KeyShare := false` or `x25519KeyShare := false`). A cookie-only
+  HelloRetryRequest (no key_share) is also accepted, as
+  `openssl s_server -stateless` sends whatever the shares. The second
+  ClientHello is then the first one plus the cookie, and the offered groups
+  stay as they were. A HelloRetryRequest that changes nothing (no key_share, no
+  cookie) is refused. `acceptHelloRetryRequest_frame` proves the retry installs
+  no keys.
 - **Post-handshake core**: both roles receive KeyUpdate, advance the read
   epoch, and, while the local write side remains open, answer
   `update_requested` under the old write epoch before advancing it. Responses
@@ -418,7 +422,7 @@ Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
 0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
-AES-GCM on the server side, AES-256-GCM, a cookie-only HelloRetryRequest (one without key_share), and post-quantum
+AES-GCM on the server side, AES-256-GCM, and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
 *negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 +

@@ -16,6 +16,8 @@ to it as plaintext records.
   (`Tls.Server.checkRetryClientHello`). The transcript becomes
   `message_hash(ClientHello1) ‖ HelloRetryRequest ‖ ClientHello2`, and a
   cookie is echoed verbatim.
+- A cookie-only HelloRetryRequest (no key_share) yields the first ClientHello
+  plus the cookie; one with neither key_share nor cookie is refused.
 - Each RFC 8446 §4.1.4 violation is refused: a second HelloRetryRequest; a
   group the client already shared or never offered; a cipher suite it did not
   offer; a changed session id; an extension it did not offer; a malformed
@@ -53,8 +55,9 @@ private def p256Private : ByteArray := fill 32 0x53
 
 /-- A HelloRetryRequest with explicit fields, so malformed variants are easy. -/
 private def hrrMessage (group : Nat) (suite : Nat := 0x1301) (sid : ByteArray := sessionId)
-    (extra : ByteArray := .empty) : Handshake.Message :=
-  let extensions := ext 43 (u16 0x0304) ++ ext 51 (u16 group) ++ extra
+    (extra : ByteArray := .empty) (keyShare : Bool := true) : Handshake.Message :=
+  let extensions := ext 43 (u16 0x0304) ++
+    (if keyShare then ext 51 (u16 group) else .empty) ++ extra
   let body := u16 0x0303 ++ Handshake.helloRetryRequestRandom ++ vec8 sid ++ u16 suite ++
     ByteArray.mk #[0] ++ vec16 extensions
   match Handshake.frame Handshake.serverHelloType body with
@@ -238,7 +241,31 @@ private def p256OnlyRetry : IO Unit := do
     | .ok () => pure ()
     | .error error => throw (IO.userError s!"server refuses the retry to X25519: {error}")
 
+/-- A cookie-only HelloRetryRequest (no key_share), as
+`openssl s_server -stateless` sends when the first share was acceptable: the
+second ClientHello is the first one plus the cookie, the offered groups stay,
+and the suite narrows. One with neither key_share nor cookie is refused. -/
+private def cookieOnlyRetry : IO Unit := do
+  let (state, ch1Message) ← startClient
+  let ch1 ← parseHello ch1Message
+  let cookie := vec16 (ByteArray.mk #[0xc0, 0x0c, 0x1e])
+  match Client.feed state (record (hrrMessage 0 (keyShare := false) (extra := ext 44 cookie))) with
+  | .error error => throw (IO.userError s!"cookie-only HelloRetryRequest refused: {error}")
+  | .ok output =>
+    let ch2 ← parseHello (← onlyMessage output.wireBytes)
+    check "cookie-only retry: second ClientHello is not the first plus the cookie"
+      (ch2.extensions.filter (·.extensionType != 44) == ch1.extensions &&
+        ch2.extensions.any (fun e => e.extensionType == 44 && e.data == cookie) &&
+        ch2.random == ch1.random && ch2.legacySessionId == ch1.legacySessionId &&
+        ch2.cipherSuites == ch1.cipherSuites)
+    check "cookie-only retry changed the offered groups or kept both suites"
+      (output.state.offeredKeyShareGroups == #[.x25519] &&
+        output.state.offeredCipherSuites == #[0x1301])
+  expectError "HelloRetryRequest with neither key_share nor cookie"
+    (Client.feed state (record (hrrMessage 0 (keyShare := false)))) isIllegal
+
 def main : IO Unit := do
+  cookieOnlyRetry
   retryToP256
   cookieEcho
   refusals

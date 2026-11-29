@@ -51,7 +51,7 @@ jobs:
             for case in "X25519||false" "P-256||false" "P-256|--p256-retry|true" \
                 "P-256 -stateless|--p256-retry|true" "X25519|--empty-key-share|true" \
                 "X25519 -stateless|--empty-key-share|true" "X25519|--p256-only|true" \
-                "P-256|--p256-only|false"; do
+                "P-256|--p256-only|false" "X25519 -stateless||true"; do
               IFS='|' read -r server_opts client_opts hrr <<< "$case"
               # shellcheck disable=SC2086 # server_opts holds the group and flags
               (sleep 3; echo "pong from openssl"; sleep 5) | openssl s_server -accept 18443 -tls1_3 \

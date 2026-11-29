@@ -133,8 +133,9 @@ structure Observed where
   decoder : Record.Decoder := {}
   serverHello : Option Handshake.ServerHello := none
   helloRetryRequest : Bool := false
-  /-- The group and cookie presence of the HelloRetryRequest, if one passed. -/
-  retry : Option (Handshake.NamedGroup × Bool) := none
+  /-- The group (none for a cookie-only retry) and cookie presence of the
+  HelloRetryRequest, if one passed. -/
+  retry : Option (Option Handshake.NamedGroup × Bool) := none
 
 /-- Inspect plaintext handshake records for the ServerHello or a HelloRetryRequest. -/
 def observe (seen : Observed) (tls : ByteArray) : Observed := Id.run do
@@ -148,7 +149,7 @@ def observe (seen : Observed) (tls : ByteArray) : Observed := Id.run do
         if let .ok (message, _) := Handshake.decodeOne record.fragment then
           if Handshake.isHelloRetryRequest message then
             seen := { seen with helloRetryRequest := true }
-            if let .ok hrr := Handshake.parseHelloRetryRequest message then
+            if let .ok hrr := Handshake.parseRetryRequest message then
               seen := { seen with retry := some (hrr.selectedGroup,
                 hrr.extensions.any (·.extensionType == Handshake.cookieExtension)) }
           else if let .ok hello := Handshake.parseServerHello message then
@@ -262,7 +263,7 @@ def probe (host : String) (port : Nat) (flight : FirstFlight) : IO Unit := do
     | none => log "suite/group unknown (ServerHello not observed)"
     match seen.retry with
     | some (group, cookie) =>
-      log s!"HRR yes, selected {groupName group}, cookie {if cookie then "yes" else "no"}"
+      log s!"HRR yes, selected {(group.map groupName).getD "none (cookie only)"}, cookie {if cookie then "yes" else "no"}"
     | none => log s!"HRR {if seen.helloRetryRequest || state.helloRetried then "yes" else "no"}"
     if flight == .empty && !state.helloRetried then
       fail "--hrr-empty: the handshake completed without a HelloRetryRequest"

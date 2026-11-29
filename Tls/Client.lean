@@ -544,7 +544,7 @@ private def hrrExtensionAllowed (extensionType : UInt16) : Bool :=
 /-- The checks RFC 8446 §4.1.4 puts on a HelloRetryRequest, returning the
 cookie extension data to echo, if any. Factored out so `acceptHelloRetryRequest`
 stays a short chain of binds. -/
-private def checkHelloRetryRequest (state : State) (hrr : Handshake.HelloRetryRequest) :
+private def checkHelloRetryRequest (state : State) (hrr : Handshake.RetryRequest) :
     Except Error (Option ByteArray) := do
   if state.helloRetried then
     throw (.unexpectedHandshake state.phase Handshake.serverHelloType)
@@ -557,16 +557,21 @@ private def checkHelloRetryRequest (state : State) (hrr : Handshake.HelloRetryRe
   for ext in hrr.extensions do
     unless hrrExtensionAllowed ext.extensionType do
       throw (.unsupportedExtension ext.extensionType)
-  -- The selected group must be one the client advertised but sent no share
+  -- A selected group must be one the client advertised but sent no share
   -- for; otherwise the retry would change nothing (RFC 8446 §4.1.4).
-  unless state.advertisedGroups.contains hrr.selectedGroup do
-    throw (.illegalParameter
-      s!"HelloRetryRequest selected group {hrr.selectedGroup.toUInt16} that the client did not offer")
-  if state.offeredKeyShareGroups.contains hrr.selectedGroup then
-    throw (.illegalParameter
-      s!"HelloRetryRequest selected group {hrr.selectedGroup.toUInt16}, which already had a key share")
+  if let some group := hrr.selectedGroup then
+    unless state.advertisedGroups.contains group do
+      throw (.illegalParameter
+        s!"HelloRetryRequest selected group {group.toUInt16} that the client did not offer")
+    if state.offeredKeyShareGroups.contains group then
+      throw (.illegalParameter
+        s!"HelloRetryRequest selected group {group.toUInt16}, which already had a key share")
   match hrr.extensions.find? (·.extensionType == Handshake.cookieExtension) with
-  | none => pure none
+  | none =>
+    -- Without a cookie the retry must at least change the key share.
+    if hrr.selectedGroup.isNone then
+      throw (.illegalParameter "HelloRetryRequest requests no change to the ClientHello")
+    pure none
   | some ext =>
     -- `opaque cookie<1..2^16-1>`: a nonempty vector filling the extension.
     unless ext.data.size ≥ 3 &&
@@ -584,23 +589,30 @@ private def publicShare (state : State) : Handshake.NamedGroup → Except Error 
       | throw (.invalidPrivateKey .secp256r1)
     pure publicKey
 
+/-- The new share a HelloRetryRequest asks for, or `none` for a cookie-only one
+(the second ClientHello then keeps the first one's shares). -/
+private def retryShare (state : State) :
+    Option Handshake.NamedGroup → Except Error (Option (Handshake.NamedGroup × ByteArray))
+  | none => pure none
+  | some group => do pure (some (group, ← publicShare state group))
+
 /-- Accept a HelloRetryRequest (RFC 8446 §4.1.4) and answer with the second
 ClientHello. The transcript becomes `message_hash(ClientHello1) ‖
 HelloRetryRequest ‖ ClientHello2` (§4.4.1), and the next ServerHello must
-select the retry's cipher suite and group: `offeredCipherSuites` and
-`offeredKeyShareGroups` narrow to them, so `checkServerHello` enforces it. No
-keys exist yet. -/
+select the retry's cipher suite and, when it named one, its group:
+`offeredCipherSuites` and `offeredKeyShareGroups` narrow to them, so
+`checkServerHello` enforces it. A cookie-only HelloRetryRequest (no key_share)
+keeps the first ClientHello's shares and adds the cookie. No keys exist yet. -/
 def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     Except Error (State × ByteArray) := do
   unless state.phase == .waitingServerHello do
     throw (.unexpectedHandshake state.phase message.msgType)
-  let hrr ← liftHandshake (Handshake.parseHelloRetryRequest message)
+  let hrr ← liftHandshake (Handshake.parseRetryRequest message)
   let cookie ← checkHelloRetryRequest state hrr
   let some helloConfig := state.clientHelloConfig?
     | throw (.internalState "no ClientHello to retry")
-  let publicKey ← publicShare state hrr.selectedGroup
-  let retry ← liftHandshake
-    (Handshake.encodeRetryClientHello helloConfig hrr.selectedGroup publicKey cookie)
+  let share ← retryShare state hrr.selectedGroup
+  let retry ← liftHandshake (Handshake.encodeRetryClientHello helloConfig share cookie)
   let messageHash ← liftHandshake
     (Handshake.frame Handshake.messageHashType (HaclStar.sha256 state.transcript))
   let wireBytes ← liftRecord (Record.encodePlaintext .handshake retry.encoded)
@@ -608,7 +620,9 @@ def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     transcript := messageHash.encoded ++ message.encoded ++ retry.encoded
     helloRetried := true
     offeredCipherSuites := #[hrr.cipherSuite]
-    offeredKeyShareGroups := #[hrr.selectedGroup] }, wireBytes)
+    offeredKeyShareGroups := match hrr.selectedGroup with
+      | some group => #[group]
+      | none => state.offeredKeyShareGroups }, wireBytes)
 
 private def feedPlaintextHandshake (state : State) (fragment : ByteArray) :
     Except Error (State × ByteArray) := do
