@@ -135,6 +135,7 @@ Each test is its own executable, as in `Test/BUILD.bazel`. They read
 package root: `lake test` builds and runs all of them. -/
 
 lean_exe «aes-gcm-test» where root := `Test.AesGcmTest
+lean_exe «sha384-kat-test» where root := `Test.Sha384Kat
 lean_exe «exporter-test» where root := `Test.ExporterTest
 lean_exe «tls-client-hrr-test» where root := `Test.TlsClientHrrTest
 lean_exe «tls-server-suite-test» where root := `Test.TlsServerSuiteTest
@@ -164,7 +165,7 @@ lean_exe «tls13-s7probe» where root := `Tools.S7Probe
 lean_exe «tls-external-client» where root := `Test.TlsExternalClient
 
 def testExes : Array String := #[
-  "aes-gcm-test", "exporter-test", "tls-client-hrr-test", "tls-server-suite-test",
+  "aes-gcm-test", "sha384-kat-test", "exporter-test", "tls-client-hrr-test", "tls-server-suite-test",
   "hacl-kat-test", "tls-handshake-test", "tls-record-test",
   "tls-server-interop-test", "workload-identity-test", "x509-certificate-test",
   "x509-chain-test", "x509-channel-binding-test", "x509-der-test",

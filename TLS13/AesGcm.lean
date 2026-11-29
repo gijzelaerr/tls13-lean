@@ -3,7 +3,7 @@ module
 public section
 
 /-!
-AES-128-GCM (FIPS 197, NIST SP 800-38D) in pure Lean, for the TLS 1.3 cipher
+AES-128-GCM and AES-256-GCM (FIPS 197, NIST SP 800-38D) in pure Lean, for the TLS 1.3 cipher
 suite `TLS_AES_128_GCM_SHA256`.
 
 HACL\*'s portable C has no AES-GCM: the pinned distribution has it only as Vale
@@ -24,7 +24,14 @@ nonce, `encrypt` returning `ciphertext ‖ tag` and `decrypt` taking that layout
 namespace TLS13
 namespace AesGcm
 
+/-- AES-128-GCM key length. -/
 @[expose] def keyLength : Nat := 16
+/-- AES-256-GCM key length. -/
+@[expose] def keyLength256 : Nat := 32
+
+/-- AES-128 and AES-256 keys. -/
+def validKey (key : ByteArray) : Bool :=
+  key.size == keyLength || key.size == keyLength256
 @[expose] def nonceLength : Nat := 12
 @[expose] def tagLength : Nat := 16
 
@@ -57,20 +64,24 @@ def sbox : Array UInt8 := #[
 
 /-- The 176 bytes of the 11 round keys of a 16-byte key (FIPS 197 §5.2). -/
 def expandKey (key : ByteArray) : ByteArray := Id.run do
-  let mut w := key.extract 0 16
+  -- Nk words of key, Nr = Nk + 6 rounds, 4 (Nr + 1) words of round keys.
+  let nk := if key.size == 32 then 8 else 4
+  let mut w := key.extract 0 (4 * nk)
   let mut rcon : UInt8 := 1
-  for i in [4:44] do
+  for i in [nk:4 * (nk + 7)] do
     let t0 := w.get! (4 * (i - 1))
     let t1 := w.get! (4 * (i - 1) + 1)
     let t2 := w.get! (4 * (i - 1) + 2)
     let t3 := w.get! (4 * (i - 1) + 3)
     let (t0, t1, t2, t3) :=
-      if i % 4 = 0 then (sub t1 ^^^ rcon, sub t2, sub t3, sub t0) else (t0, t1, t2, t3)
-    if i % 4 = 0 then rcon := xtime rcon
-    w := w.push (w.get! (4 * (i - 4)) ^^^ t0)
-    w := w.push (w.get! (4 * (i - 4) + 1) ^^^ t1)
-    w := w.push (w.get! (4 * (i - 4) + 2) ^^^ t2)
-    w := w.push (w.get! (4 * (i - 4) + 3) ^^^ t3)
+      if i % nk = 0 then (sub t1 ^^^ rcon, sub t2, sub t3, sub t0)
+      else if nk == 8 && i % nk = 4 then (sub t0, sub t1, sub t2, sub t3)
+      else (t0, t1, t2, t3)
+    if i % nk = 0 then rcon := xtime rcon
+    w := w.push (w.get! (4 * (i - nk)) ^^^ t0)
+    w := w.push (w.get! (4 * (i - nk) + 1) ^^^ t1)
+    w := w.push (w.get! (4 * (i - nk) + 2) ^^^ t2)
+    w := w.push (w.get! (4 * (i - nk) + 3) ^^^ t3)
   return w
 
 private def addRoundKey (state : Array UInt8) (keys : ByteArray) (round : Nat) :
@@ -93,13 +104,15 @@ private def mixColumns (state : Array UInt8) : Array UInt8 :=
 
 /-- Encrypt one 16-byte block under expanded round keys. -/
 def encryptBlockExpanded (keys : ByteArray) (block : ByteArray) : ByteArray := Id.run do
+  -- 11 round keys for AES-128, 15 for AES-256.
+  let rounds := keys.size / 16 - 1
   let mut state := addRoundKey (Array.ofFn (n := 16) fun i => block.get! i.val) keys 0
-  for round in [1:10] do
+  for round in [1:rounds] do
     state := addRoundKey (mixColumns (subShift state)) keys round
-  state := addRoundKey (subShift state) keys 10
+  state := addRoundKey (subShift state) keys rounds
   return ByteArray.mk state
 
-/-- Encrypt one 16-byte block under a 16-byte key (FIPS 197). -/
+/-- Encrypt one 16-byte block under a 16- or 32-byte key (FIPS 197). -/
 def encryptBlock (key block : ByteArray) : ByteArray :=
   encryptBlockExpanded (expandKey key) block
 
@@ -190,11 +203,11 @@ private def withinLimits (aad text : ByteArray) : Bool :=
   text.size ≤ (2 ^ 39 - 256) / 8 && aad.size < 2 ^ 61
 
 /-- AEAD-Encrypt. Returns `ciphertext ‖ tag` (`plaintext.size + 16` bytes). A
-key not exactly 16 bytes, a nonce not exactly 12 bytes, or an input past the
+key that is not 16 or 32 bytes, a nonce not exactly 12 bytes, or an input past the
 GCM limits returns the empty `ByteArray` misuse sentinel, as
 `HaclStar.ChaCha20Poly1305.encrypt` does. -/
 def encrypt (key nonce aad plaintext : ByteArray) : ByteArray :=
-  if key.size != keyLength || nonce.size != nonceLength || !withinLimits aad plaintext then
+  if !validKey key || nonce.size != nonceLength || !withinLimits aad plaintext then
     ByteArray.empty
   else
     let keys := expandKey key
@@ -210,7 +223,7 @@ private def bytesEqual (a b : ByteArray) : Bool :=
 key or nonce length, an input past the GCM limits, or an input shorter than
 the 16-byte tag. -/
 def decrypt (key nonce aad ctAndTag : ByteArray) : Option ByteArray :=
-  if key.size != keyLength || nonce.size != nonceLength || ctAndTag.size < tagLength then
+  if !validKey key || nonce.size != nonceLength || ctAndTag.size < tagLength then
     none
   else
     let ciphertext := ctAndTag.extract 0 (ctAndTag.size - tagLength)

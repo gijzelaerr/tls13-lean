@@ -54,6 +54,14 @@ lean_test(
     ],
 )
 
+# HMAC-SHA384 (RFC 4231) and HKDF-SHA384 (OpenSSL) bindings.
+lean_test(
+    name = "sha384_kat_test",
+    srcs = ["Sha384Kat.lean"],
+    data = glob(["Fixtures/Sha384/*.txt"]),
+    deps = ["//HaclStar:haclstar"],
+)
+
 # End-to-end validation of the FFI pipeline: exercises every HACL* binding with
 # published RFC vectors where available, plus sign/verify roundtrips, tamper
 # checks, and boundary rejection; it checks the TLS 1.3 key schedule against

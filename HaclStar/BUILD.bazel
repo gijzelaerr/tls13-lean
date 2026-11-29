@@ -45,7 +45,7 @@ lean_library(
 
 # The trusted C boundary, audited exactly. These modules are the *only* place
 # in the repo where Lean constants are backed by native code, and this target
-# is the sole auditor of the `HaclStar` prefix: the sixteen `@[extern] opaque`
+# is the sole auditor of the `HaclStar` prefix: the nineteen `@[extern] opaque`
 # FFI imports are pinned by name and symbol, so an extern or opaque appearing,
 # vanishing, or changing its C symbol is a build failure. The sibling audits
 # (//TLS13:tls13_assurance, //Tls:tls_assurance) declare `HaclStar` as
@@ -69,6 +69,9 @@ lean_assurance_test(
         "HaclStar.Hkdf.expandSha256",
         "HaclStar.Hkdf.extractSha256",
         "HaclStar.hmacSha256",
+        "HaclStar.hmacSha384",
+        "HaclStar.Hkdf.expandSha384",
+        "HaclStar.Hkdf.extractSha384",
         "HaclStar.P256.ecdh",
         "HaclStar.P256.publicKey",
         "HaclStar.sha256",
@@ -88,6 +91,9 @@ lean_assurance_test(
         "HaclStar.Hkdf.expandSha256": "all:standard:tls13_hacl_hkdf_expand_sha256",
         "HaclStar.Hkdf.extractSha256": "all:standard:tls13_hacl_hkdf_extract_sha256",
         "HaclStar.hmacSha256": "all:standard:tls13_hacl_hmac_sha256",
+        "HaclStar.hmacSha384": "all:standard:tls13_hacl_hmac_sha384",
+        "HaclStar.Hkdf.expandSha384": "all:standard:tls13_hacl_hkdf_expand_sha384",
+        "HaclStar.Hkdf.extractSha384": "all:standard:tls13_hacl_hkdf_extract_sha384",
         "HaclStar.P256.ecdh": "all:standard:tls13_hacl_p256_ecdh",
         "HaclStar.P256.publicKey": "all:standard:tls13_hacl_p256_public_key",
         "HaclStar.sha256": "all:standard:tls13_hacl_sha256",

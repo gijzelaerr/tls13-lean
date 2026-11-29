@@ -9,7 +9,8 @@
 > TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
 > ChaCha20-Poly1305):
 >
-> - `TLS_AES_256_GCM_SHA384`, possibly (the client already offers `TLS_AES_128_GCM_SHA256`).
+> - `TLS_AES_256_GCM_SHA384`: AES-256-GCM and the HKDF/HMAC-SHA384 bindings exist and are
+>   tested; the key schedule and engines are still SHA-256-only, so the suite is not offered yet.
 >
 > The status badges below still point at the archived original.
 
@@ -425,7 +426,8 @@ Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
 0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
-AES-256-GCM, and post-quantum
+`TLS_AES_256_GCM_SHA384` (its primitives exist, but the key schedule and the
+engines are SHA-256-only), and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
 *negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 or AES-128-GCM +
@@ -595,7 +597,7 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs fifteen hermetic, offline suites plus the three assurance
+`bazel test //...` runs sixteen hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
@@ -603,7 +605,8 @@ audits above:
 | `hacl_kat_test` | Coverage for every binding, using published vectors where available: SHA-2 (FIPS 180), HMAC (RFC 4231), HKDF (RFC 5869), X25519 (RFC 7748), P-256 ECDH (RFC 5903), ChaCha20-Poly1305 (RFC 8439) + tamper detection, Ed25519 (RFC 8032), ECDSA roundtrip, and broad RFC 8448 key-schedule checkpoints plus a hand-encoded `HkdfLabel`; it also exercises HKDF's expansion ceiling and rejects malformed X25519/AEAD dimensions at the FFI boundary |
 | `tls_handshake_test` | Wire codecs against a GREASE-laden, fragmented, reordered ClientHello; record reassembly across TCP boundaries; missing-extension and duplicate-extension alerts; the full HelloRetryRequest flow |
 | `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it, under both AEADs |
-| `aes_gcm_test` | AES-128-GCM: the FIPS 197 C.1 block, the AES-128 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
+| `aes_gcm_test` | AES-128-GCM and AES-256-GCM: the FIPS 197 C.1 and C.3 blocks, the AES-128 and AES-256 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
+| `sha384_kat_test` | HMAC-SHA384 against RFC 4231 and HKDF-SHA384 extract/expand against OpenSSL, up to the 255 × 48-byte maximum and refusal above it |
 | `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
 | `tls_client_hrr_test` | Client HelloRetryRequest: the second ClientHello carries exactly the requested P-256 share and passes the server's strict retry checks; the `message_hash` transcript; cookie echo; refusal of a second HRR, an already-shared or unoffered group, an unoffered suite, a changed session id, an unoffered extension and a malformed cookie; and a following ServerHello that changes group or suite |
 | `tls_server_suite_test` | Server cipher-suite selection, client ↔ server: the default preference negotiates ChaCha20-Poly1305; AES-only and AES-first select AES-128-GCM, with application data both ways; the suite chosen at the first ClientHello carries across a HelloRetryRequest; and no common suite is refused |
@@ -663,7 +666,7 @@ them into every executable as the `haclstar` `extern_lib`:
 
 ```sh
 lake build        # the Tls library and everything it imports
-lake test         # builds and runs the fifteen test executables
+lake test         # builds and runs the sixteen test executables
 ```
 
 `lake test` runs the same suites as `bazel test //...` except the assurance
