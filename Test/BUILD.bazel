@@ -30,6 +30,18 @@ lean_test(
     deps = ["//Tls:tls"],
 )
 
+# Server cipher-suite selection: preference order, AES-128-GCM both ways,
+# the suite across a HelloRetryRequest, and no common suite.
+lean_test(
+    name = "tls_server_suite_test",
+    srcs = ["TlsServerSuiteTest.lean"],
+    data = ["Fixtures/Tls/server_cert.pem"],
+    deps = [
+        "//HaclStar:haclstar",
+        "//Tls:tls",
+    ],
+)
+
 # RFC 8446 §7.5 exporter against OpenSSL's SSL_export_keying_material.
 lean_test(
     name = "exporter_test",

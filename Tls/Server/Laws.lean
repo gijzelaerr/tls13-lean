@@ -401,9 +401,12 @@ private theorem acceptClientHello_write {state next : State}
   split at h <;>
     first
       | (obtain ⟨group, _, h⟩ := except_bind_ok_inv h
+         obtain ⟨suite, _, h⟩ := except_bind_ok_inv h
          split at h
-         · exact completeClientHello_write h
-         · exact sendHelloRetryRequest_write h)
+         · have hw := completeClientHello_write h
+           exact hw
+         · have hw := sendHelloRetryRequest_write h
+           exact hw)
       | (split at h <;>
           first
             | cases h
@@ -938,6 +941,7 @@ private theorem acceptClientHello_wellFormed {state next : State}
   split at h <;>
     first
       | (obtain ⟨group, _, h⟩ := except_bind_ok_inv h
+         obtain ⟨suite, _, h⟩ := except_bind_ok_inv h
          split at h
          · exact completeClientHello_wellFormed h
          · exact sendHelloRetryRequest_wellFormed h hkeys)
@@ -1708,7 +1712,8 @@ theorem sendHelloRetryRequest_messageHash {state next : State}
     {group : Handshake.NamedGroup} {wire : ByteArray}
     (h : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
     ∃ retry messageHash,
-      Handshake.encodeHelloRetryRequest hello.legacySessionId group = .ok retry ∧
+      Handshake.encodeHelloRetryRequest hello.legacySessionId group
+          (state.cipherSuiteSelected.getD Handshake.tlsChaCha20Poly1305Sha256) = .ok retry ∧
         Handshake.frame Handshake.messageHashType
             (HaclStar.sha256 message.encoded) = .ok messageHash ∧
         next.transcript = messageHash.encoded ++ retry.encoded ∧
@@ -2376,9 +2381,9 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨serverHelloWire, _, h⟩ := except_bind_ok_inv h
   have hgoal : ∀ (p₁ c₁ p₂ c₂ : ByteArray) (swk sak fk : Record.TrafficKeys)
       (n : State),
-      Record.deriveTrafficKeys .chacha20Poly1305
+      Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected)
         (TLS13.KeySchedule.deriveSecret p₁ "s hs traffic" c₁) = .ok swk →
-      Record.deriveTrafficKeys .chacha20Poly1305
+      Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected)
         (TLS13.KeySchedule.deriveSecret p₂ "s ap traffic" c₂) = .ok sak →
       Record.WithinEpoch H (some swk) (some fk) →
       n.writeKeys? = some sak → SpecEffect H state n := by
@@ -2438,9 +2443,10 @@ private theorem acceptClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   split at h <;>
     first
       | (obtain ⟨group, _, h⟩ := except_bind_ok_inv h
+         obtain ⟨suite, _, h⟩ := except_bind_ok_inv h
          split at h
-         · exact completeClientHello_epochs hi h hnone
-         · exact sendHelloRetryRequest_epochs h)
+         · exact SpecEffect.of_eq (completeClientHello_epochs hi h hnone) rfl
+         · exact SpecEffect.of_eq (sendHelloRetryRequest_epochs h) rfl)
       | (split at h <;>
           first
             | cases h

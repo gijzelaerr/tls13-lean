@@ -74,3 +74,21 @@ jobs:
               grep -qx "EXPORTER $expected" <<< "$out"
             done
           done
+      # The Lean server against openssl s_client, one suite at a time.
+      - name: Server against openssl s_client
+        run: |
+          lake build tls-external-server
+          dir=$(mktemp -d)
+          for suite in TLS_AES_128_GCM_SHA256:4865 TLS_CHACHA20_POLY1305_SHA256:4867; do
+            .lake/build/bin/tls-external-server 18444 > "$dir/lean-server.log" 2>&1 &
+            server=$!
+            for _ in $(seq 50); do grep -q READY "$dir/lean-server.log" && break; sleep 0.2; done
+            out=$(printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' | timeout 30 openssl s_client \
+              -connect 127.0.0.1:18444 -tls1_3 -ciphersuites "${suite%%:*}" -servername localhost \
+              -ign_eof 2>&1)
+            wait "$server"
+            echo "${suite%%:*}: $(grep NEGOTIATED "$dir/lean-server.log")"
+            grep -q "Cipher is ${suite%%:*}" <<< "$out"
+            grep -q "^OK" <<< "$out"
+            grep -q "NEGOTIATED suite=(some ${suite##*:})" "$dir/lean-server.log"
+          done

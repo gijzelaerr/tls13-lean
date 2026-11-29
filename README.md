@@ -361,10 +361,13 @@ Four Bazel packages:
 
 Implemented and negotiated:
 
-- **Cipher suites**: the server negotiates only `TLS_CHACHA20_POLY1305_SHA256`
-  — deliberately the single suite whose every primitive is portable scalar C
+- **Cipher suites**: the server picks the first suite in
+  `Server.Config.cipherSuites` that the client offers. The default is
+  `TLS_CHACHA20_POLY1305_SHA256`, then `TLS_AES_128_GCM_SHA256`. ChaCha20 comes
+  first because it is the one suite whose every primitive is portable scalar C
   in HACL\* (no per-CPU assembly), so the build is identical on x86-64 and
-  arm64. The client offers `TLS_AES_128_GCM_SHA256` first and then
+  arm64. The suite chosen for the first ClientHello is kept across a
+  HelloRetryRequest. The client offers `TLS_AES_128_GCM_SHA256` first and then
   `TLS_CHACHA20_POLY1305_SHA256`, because Siemens S7-1200/1500 PLCs refuse
   ChaCha20-Poly1305. HACL\* has AES-GCM only as x86-64/POWER assembly, so
   AES-128-GCM is the pure-Lean `TLS13.AesGcm`: tested against FIPS 197, Go's
@@ -422,10 +425,10 @@ Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
 0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
-AES-GCM on the server side, AES-256-GCM, and post-quantum
+AES-256-GCM, and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
-*negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 +
+*negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 or AES-128-GCM +
 X25519/P-256 + Ed25519 — algorithms implemented by the clients in the interop
 gate), but its *acceptance* follows RFC 9846's select-from-overlap rule:
 unknown cipher suites, groups, signature schemes, GREASE values, and
@@ -592,7 +595,7 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs fourteen hermetic, offline suites plus the three assurance
+`bazel test //...` runs fifteen hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
@@ -603,6 +606,7 @@ audits above:
 | `aes_gcm_test` | AES-128-GCM: the FIPS 197 C.1 block, the AES-128 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
 | `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
 | `tls_client_hrr_test` | Client HelloRetryRequest: the second ClientHello carries exactly the requested P-256 share and passes the server's strict retry checks; the `message_hash` transcript; cookie echo; refusal of a second HRR, an already-shared or unoffered group, an unoffered suite, a changed session id, an unoffered extension and a malformed cookie; and a following ServerHello that changes group or suite |
+| `tls_server_suite_test` | Server cipher-suite selection, client ↔ server: the default preference negotiates ChaCha20-Poly1305; AES-only and AES-first select AES-128-GCM, with application data both ways; the suite chosen at the first ClientHello carries across a HelloRetryRequest; and no common suite is refused |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
@@ -659,7 +663,7 @@ them into every executable as the `haclstar` `extern_lib`:
 
 ```sh
 lake build        # the Tls library and everything it imports
-lake test         # builds and runs the fourteen test executables
+lake test         # builds and runs the fifteen test executables
 ```
 
 `lake test` runs the same suites as `bazel test //...` except the assurance
