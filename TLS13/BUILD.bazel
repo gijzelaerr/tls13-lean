@@ -10,6 +10,7 @@ load("//:assurance_types.bzl", "TLS13_PRINCIPAL_TYPES")
 lean_library(
     name = "tls13",
     srcs = [
+        "AesGcm.lean",
         "KeySchedule.lean",
         "KeySchedule/Refinement.lean",
         "KeySchedule/Spec.lean",

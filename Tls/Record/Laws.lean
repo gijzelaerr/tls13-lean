@@ -827,8 +827,8 @@ theorem advance_error_iff {keys : TrafficKeys} {e : Error} :
   · simp only [beq_iff_eq, hmax, if_false, except_pure, except_bind_ok]
     simp
 
-private theorem mkTrafficKeys_ok {secret key iv : ByteArray}
-    {keys : TrafficKeys} (h : mkTrafficKeys secret key iv = .ok keys) :
+private theorem mkTrafficKeys_ok {aead : Aead} {secret key iv : ByteArray}
+    {keys : TrafficKeys} (h : mkTrafficKeys aead secret key iv = .ok keys) :
     keys.seq = 0 ∧ keys.secret = secret := by
   unfold mkTrafficKeys at h
   split at h
@@ -837,8 +837,8 @@ private theorem mkTrafficKeys_ok {secret key iv : ByteArray}
     · cases h
   · cases h
 
-private theorem deriveTrafficKeys_ok {secret : ByteArray} {keys : TrafficKeys}
-    (h : deriveTrafficKeys secret = .ok keys) :
+private theorem deriveTrafficKeys_ok {aead : Aead} {secret : ByteArray}
+    {keys : TrafficKeys} (h : deriveTrafficKeys aead secret = .ok keys) :
     keys.seq = 0 ∧ keys.secret = secret := by
   unfold deriveTrafficKeys at h
   cases hv : validateSecret secret with
@@ -850,8 +850,8 @@ private theorem deriveTrafficKeys_ok {secret : ByteArray} {keys : TrafficKeys}
       exact mkTrafficKeys_ok h
 
 /-- A fresh key schedule starts at sequence number zero. -/
-theorem seq_deriveTrafficKeys {secret : ByteArray} {keys : TrafficKeys}
-    (h : deriveTrafficKeys secret = .ok keys) : keys.seq = 0 :=
+theorem seq_deriveTrafficKeys {aead : Aead} {secret : ByteArray} {keys : TrafficKeys}
+    (h : deriveTrafficKeys aead secret = .ok keys) : keys.seq = 0 :=
   (deriveTrafficKeys_ok h).1
 
 /-- A key update resets the record sequence number to zero. -/
@@ -897,24 +897,25 @@ As in `open_seal`, the laws are parametric: they hold for *any* `Spec.Hkdf` the
 HACL\* bindings implement, so they constrain the derivation structure and assume
 nothing about what HKDF computes. -/
 
-private theorem mkTrafficKeys_fields {secret key iv : ByteArray}
-    {keys : TrafficKeys} (h : mkTrafficKeys secret key iv = .ok keys) :
-    keys.secret = secret ∧ keys.key = key ∧ keys.iv = iv ∧ keys.seq = 0 := by
+private theorem mkTrafficKeys_fields {aead : Aead} {secret key iv : ByteArray}
+    {keys : TrafficKeys} (h : mkTrafficKeys aead secret key iv = .ok keys) :
+    keys.secret = secret ∧ keys.key = key ∧ keys.iv = iv ∧ keys.seq = 0 ∧
+      keys.aead = aead := by
   unfold mkTrafficKeys at h
   split at h
   · split at h
-    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
     · cases h
   · cases h
 
 /-- `keys` is the RFC 8446 §7.3 record-protection state of traffic secret
 `secret`: the AEAD key and the static IV are `HKDF-Expand-Label` of the secret
-under `"key"` and `"iv"` with an empty context and this cipher suite's lengths,
-and the record sequence number starts at zero. -/
+under `"key"` and `"iv"` with an empty context and the lengths of the cipher
+suite's AEAD `keys.aead`, and the record sequence number starts at zero. -/
 def TrafficKeys.DerivedFrom (H : TLS13.KeySchedule.Spec.Hkdf) (keys : TrafficKeys)
     (secret : ByteArray) : Prop :=
   keys.secret = secret ∧
-    keys.key = TLS13.KeySchedule.Spec.trafficKey H secret aeadKeyLength ∧
+    keys.key = TLS13.KeySchedule.Spec.trafficKey H secret keys.aead.keyLength ∧
     keys.iv = TLS13.KeySchedule.Spec.trafficIv H secret aeadIvLength ∧
     keys.seq = 0
 
@@ -923,20 +924,41 @@ theorem TrafficKeys.DerivedFrom.secret_eq {H : TLS13.KeySchedule.Spec.Hkdf}
     {keys : TrafficKeys} {secret : ByteArray} (h : keys.DerivedFrom H secret) :
     keys.secret = secret := h.1
 
-/-- **`deriveTrafficKeys` is RFC 8446 §7.3.** -/
-theorem deriveTrafficKeys_spec {H : TLS13.KeySchedule.Spec.Hkdf}
-    (hi : TLS13.KeySchedule.Implements H) {secret : ByteArray} {keys : TrafficKeys}
-    (h : deriveTrafficKeys secret = .ok keys) : keys.DerivedFrom H secret := by
+/-- `deriveTrafficKeys` installs the AEAD it was asked for. -/
+theorem aead_deriveTrafficKeys {aead : Aead} {secret : ByteArray} {keys : TrafficKeys}
+    (h : deriveTrafficKeys aead secret = .ok keys) : keys.aead = aead := by
   unfold deriveTrafficKeys at h
   cases hv : validateSecret secret with
   | error e => rw [hv, except_bind_error] at h; cases h
   | ok u =>
       rw [hv, except_bind_ok] at h
-      obtain ⟨hsec, hkey, hiv, hseq⟩ := mkTrafficKeys_fields h
+      exact (mkTrafficKeys_fields h).2.2.2.2
+
+/-- A key update keeps the cipher suite's AEAD. -/
+theorem TrafficKeys.aead_update {keys keys' : TrafficKeys}
+    (h : keys.update = .ok keys') : keys'.aead = keys.aead := by
+  unfold TrafficKeys.update at h
+  cases hs : updateTrafficSecret keys.secret with
+  | error e => rw [hs, except_bind_error] at h; cases h
+  | ok next =>
+      rw [hs, except_bind_ok] at h
+      exact aead_deriveTrafficKeys h
+
+/-- **`deriveTrafficKeys` is RFC 8446 §7.3.** -/
+theorem deriveTrafficKeys_spec {H : TLS13.KeySchedule.Spec.Hkdf}
+    (hi : TLS13.KeySchedule.Implements H) {aead : Aead} {secret : ByteArray}
+    {keys : TrafficKeys}
+    (h : deriveTrafficKeys aead secret = .ok keys) : keys.DerivedFrom H secret := by
+  unfold deriveTrafficKeys at h
+  cases hv : validateSecret secret with
+  | error e => rw [hv, except_bind_error] at h; cases h
+  | ok u =>
+      rw [hv, except_bind_ok] at h
+      obtain ⟨hsec, hkey, hiv, hseq, haead⟩ := mkTrafficKeys_fields h
       refine ⟨hsec, ?_, ?_, hseq⟩
-      · rw [hkey]
+      · rw [hkey, haead]
         exact TLS13.KeySchedule.expandLabel_spec hi secret .key ByteArray.empty
-          aeadKeyLength
+          aead.keyLength
       · rw [hiv]
         exact TLS13.KeySchedule.expandLabel_spec hi secret .iv ByteArray.empty
           aeadIvLength
@@ -1263,20 +1285,22 @@ theorem seal_nonce {keys next : TrafficKeys} {contentType : ContentType}
             · rename_i nonce hnonce
               rw [hnonce, TrafficKeys.nonce_eq hnonce]
 
-/-- **`open` inverts `seal`, modulo the opaque AEAD.** `haead` states that
-the HACL* binding round-trips on identical key, nonce, and additional data —
-it is an `@[extern] opaque` FFI import, so this is the precise boundary of
-what Lean can know about it. Under that assumption, a successful `seal`
+/-- **`open` inverts `seal`, modulo the AEAD.** `haead` states that the record
+AEAD `keys.aead` round-trips on identical key, nonce, and additional data. For
+ChaCha20-Poly1305 that is the HACL* binding — an `@[extern] opaque` FFI
+import, so this is the precise boundary of what Lean can know about it; for
+AES-128-GCM it is the unproved pure-Lean `TLS13.AesGcm`. Under that
+assumption, a successful `seal`
 produced the wire encoding of a single well-formed TLSCiphertext record, and
 `open` under the same initial keys returns the original content type,
 fragment, and padding length together with the identically advanced traffic
 state. -/
 theorem open_seal
+    {keys next : TrafficKeys}
     (haead : ∀ key nonce aad plaintext,
-      HaclStar.ChaCha20Poly1305.decrypt key nonce aad
-          (HaclStar.ChaCha20Poly1305.encrypt key nonce aad plaintext) =
+      keys.aead.decrypt key nonce aad (keys.aead.encrypt key nonce aad plaintext) =
         some plaintext)
-    {keys next : TrafficKeys} {contentType : ContentType}
+    {contentType : ContentType}
     {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
     ∃ ciphertext : ByteArray,
@@ -1323,7 +1347,7 @@ theorem open_seal
                       nonce).size ≤ maxCiphertextLength
                   rw [hcs]
                   exact ⟨by omega, Nat.le_of_not_lt hctLen⟩
-                · have hdec : HaclStar.ChaCha20Poly1305.decrypt keys.key nonce
+                · have hdec : keys.aead.decrypt keys.key nonce
                       (RawRecord.header ⟨.applicationData, legacyRecordVersion,
                         sealedCiphertext keys contentType fragment paddingLength
                           nonce⟩)
@@ -1340,7 +1364,7 @@ theorem open_seal
                     rw [hcs]
                     rw [show sealedCiphertext keys contentType fragment
                         paddingLength nonce =
-                        HaclStar.ChaCha20Poly1305.encrypt keys.key nonce
+                        keys.aead.encrypt keys.key nonce
                           (encodeHeader .applicationData legacyRecordVersion
                             (fragment.size + 1 + paddingLength +
                               aeadTagLength))
@@ -1371,11 +1395,11 @@ back (via `decodeStep`) as exactly one record with no residual, and that
 record `open`s — under the AEAD round-trip assumption — to the original
 plaintext with the identically advanced keys. -/
 theorem decodeStep_seal_open
+    {keys next : TrafficKeys}
     (haead : ∀ key nonce aad plaintext,
-      HaclStar.ChaCha20Poly1305.decrypt key nonce aad
-          (HaclStar.ChaCha20Poly1305.encrypt key nonce aad plaintext) =
+      keys.aead.decrypt key nonce aad (keys.aead.encrypt key nonce aad plaintext) =
         some plaintext)
-    {keys next : TrafficKeys} {contentType : ContentType}
+    {contentType : ContentType}
     {fragment wire : ByteArray} {paddingLength : Nat}
     (h : «seal» keys contentType fragment paddingLength = .ok (next, wire)) :
     ∃ record : RawRecord,
@@ -1980,7 +2004,7 @@ protected or opened a record. -/
 def TrafficKeys.ProtectsWith (H : Spec.Hkdf) (keys : TrafficKeys)
     (secret : ByteArray) : Prop :=
   keys.secret = secret ∧
-    keys.key = Spec.trafficKey H secret aeadKeyLength ∧
+    keys.key = Spec.trafficKey H secret keys.aead.keyLength ∧
     keys.iv = Spec.trafficIv H secret aeadIvLength
 
 theorem TrafficKeys.DerivedFrom.protectsWith {H : Spec.Hkdf} {keys : TrafficKeys}

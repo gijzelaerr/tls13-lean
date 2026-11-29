@@ -105,6 +105,7 @@ lean_lib «HaclStar» where
 
 lean_lib «TLS13» where
   roots := #[
+    `TLS13.AesGcm,
     `TLS13.KeySchedule,
     `TLS13.KeySchedule.Refinement,
     `TLS13.KeySchedule.Spec,
@@ -130,6 +131,7 @@ Each test is its own executable, as in `Test/BUILD.bazel`. They read
 `Test/Fixtures/...` relative to the working directory, so run them from the
 package root: `lake test` builds and runs all of them. -/
 
+lean_exe «aes-gcm-test» where root := `Test.AesGcmTest
 lean_exe «hacl-kat-test» where root := `Test.HaclKat
 lean_exe «tls-handshake-test» where root := `Test.TlsHandshakeTest
 lean_exe «tls-record-test» where root := `Test.TlsRecordTest
@@ -146,8 +148,12 @@ lean_exe «x509-signature-test» where root := `Test.X509SignatureTest
 Not part of `lake test`. -/
 lean_exe «tls-external-server» where root := `Test.TlsExternalServer
 
+/-- A one-shot TLS client for manual checks against an external server, such as
+`openssl s_server`. Not part of `lake test`. -/
+lean_exe «tls-external-client» where root := `Test.TlsExternalClient
+
 def testExes : Array String := #[
-  "hacl-kat-test", "tls-handshake-test", "tls-record-test",
+  "aes-gcm-test", "hacl-kat-test", "tls-handshake-test", "tls-record-test",
   "tls-server-interop-test", "workload-identity-test", "x509-certificate-test",
   "x509-chain-test", "x509-channel-binding-test", "x509-der-test",
   "x509-hostname-test", "x509-signature-test"]

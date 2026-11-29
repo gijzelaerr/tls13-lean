@@ -2601,13 +2601,14 @@ private theorem acceptServerHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   simp only [pure_bind] at h
   obtain ⟨hph, h⟩ := unless_ok h
   have hnone : state.writeKeys? = none := hinv.noWriteKeys (phase_eq_of_beq hph)
-  have hgoal : ∀ (parent ctx : ByteArray) (wk : Record.TrafficKeys) (n : State),
-      Record.deriveTrafficKeys
+  have hgoal : ∀ (aead : Record.Aead) (parent ctx : ByteArray) (wk : Record.TrafficKeys)
+      (n : State),
+      Record.deriveTrafficKeys aead
           (TLS13.KeySchedule.deriveSecret parent "c hs traffic" ctx) = .ok wk →
       n.writeKeys? = some wk →
       writeEpochLabel n.phase = Spec.Label.cHsTraffic →
       SpecEffect H state n := by
-    intro parent ctx wk n hd hwk hlab o ho
+    intro _ parent ctx wk n hd hwk hlab o ho
     have ho' : o = none := Record.EpochOf.none_inv (by rw [← hnone]; exact ho.1)
     subst ho'
     refine ⟨some ⟨parent, .cHsTraffic, ctx, 0⟩, ⟨?_, fun e he => ?_⟩, ?_⟩
@@ -2627,7 +2628,7 @@ private theorem acceptServerHello_epochs {H : Spec.Hkdf} (hi : Implements H)
       · obtain ⟨writeKeys, hw, h⟩ := except_bind_ok_inv h
         obtain ⟨readKeys, hr, h⟩ := except_bind_ok_inv h
         cases h
-        exact hgoal _ _ _ _ (liftRecord_ok hw) rfl rfl
+        exact hgoal _ _ _ _ _ (liftRecord_ok hw) rfl rfl
       · cases h
     · cases h
   · split at h
@@ -2636,7 +2637,7 @@ private theorem acceptServerHello_epochs {H : Spec.Hkdf} (hi : Implements H)
         · obtain ⟨writeKeys, hw, h⟩ := except_bind_ok_inv h
           obtain ⟨readKeys, hr, h⟩ := except_bind_ok_inv h
           cases h
-          exact hgoal _ _ _ _ (liftRecord_ok hw) rfl rfl
+          exact hgoal _ _ _ _ _ (liftRecord_ok hw) rfl rfl
         · cases h
       · cases h
     · cases h
@@ -2672,12 +2673,13 @@ private theorem completeServerHandshake_epochs {H : Spec.Hkdf} (hi : Implements 
     have hnone := (hinv.connected hc).2.2.1
     rw [requireHandshakeSecret_ok hhsec] at hnone
     cases hnone
-  have hgoal : ∀ (parent ctx : ByteArray) (wk : Record.TrafficKeys) (n : State),
-      Record.deriveTrafficKeys
+  have hgoal : ∀ (aead : Record.Aead) (parent ctx : ByteArray) (wk : Record.TrafficKeys)
+      (n : State),
+      Record.deriveTrafficKeys aead
           (TLS13.KeySchedule.deriveSecret parent "c ap traffic" ctx) = .ok wk →
       n.writeKeys? = some wk →
       writeEpochLabel n.phase = Spec.Label.cApTraffic → SpecEffect H state n := by
-    intro parent ctx wk n hd hwk hlab o ho
+    intro _ parent ctx wk n hd hwk hlab o ho
     have hw : state.writeKeys? = some handshakeWriteKeys := requireWriteKeys_ok hk
     have hE : Record.EpochOf H o (some handshakeWriteKeys) := by rw [← hw]; exact ho.1
     obtain ⟨e, rfl, hsec⟩ := Record.EpochOf.some_inv hE
@@ -2699,10 +2701,10 @@ private theorem completeServerHandshake_epochs {H : Spec.Hkdf} (hi : Implements 
       exact ((sealClientFlight_epochs hs).apply (Record.EpochOf.intro hsec)).2.trans
         (Record.SpecExtends.rekey hadv (ho.valid e rfl) hlt)
   split at h
-  · cases h; exact hgoal _ _ _ _ (liftRecord_ok hcak) rfl rfl
+  · cases h; exact hgoal _ _ _ _ _ (liftRecord_ok hcak) rfl rfl
   · obtain ⟨compatibilityWire, _, h⟩ := except_bind_ok_inv h
     cases h
-    exact hgoal _ _ _ _ (liftRecord_ok hcak) rfl rfl
+    exact hgoal _ _ _ _ _ (liftRecord_ok hcak) rfl rfl
 
 private theorem processHandshakeBuffer_epochs {H : Spec.Hkdf} (hi : Implements H)
     {state next : State} {wire : ByteArray}

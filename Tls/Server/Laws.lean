@@ -2376,9 +2376,9 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨serverHelloWire, _, h⟩ := except_bind_ok_inv h
   have hgoal : ∀ (p₁ c₁ p₂ c₂ : ByteArray) (swk sak fk : Record.TrafficKeys)
       (n : State),
-      Record.deriveTrafficKeys
+      Record.deriveTrafficKeys .chacha20Poly1305
         (TLS13.KeySchedule.deriveSecret p₁ "s hs traffic" c₁) = .ok swk →
-      Record.deriveTrafficKeys
+      Record.deriveTrafficKeys .chacha20Poly1305
         (TLS13.KeySchedule.deriveSecret p₂ "s ap traffic" c₂) = .ok sak →
       Record.WithinEpoch H (some swk) (some fk) →
       n.writeKeys? = some sak → SpecEffect H state n := by

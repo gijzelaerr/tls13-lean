@@ -33,6 +33,7 @@ def messageHashType : UInt8 := 254
 
 def legacyTls12Version : UInt16 := 0x0303
 def tls13Version : UInt16 := 0x0304
+def tlsAes128GcmSha256 : UInt16 := 0x1301
 def tlsChaCha20Poly1305Sha256 : UInt16 := 0x1303
 def x25519Group : UInt16 := 0x001d
 def secp256r1Group : UInt16 := 0x0017
@@ -532,7 +533,7 @@ private def alpnExtensionBytes (protocols : Array String) :
 
 /--
 Encode the minimal TLS 1.3 ClientHello used by pg-lean:
-TLS_CHACHA20_POLY1305_SHA256, first-flight X25519 and optional P-256 shares,
+TLS_AES_128_GCM_SHA256 then TLS_CHACHA20_POLY1305_SHA256, first-flight X25519 and optional P-256 shares,
 TLS 1.3 only, the supported certificate-signature schemes, and optional SNI.
 -/
 def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
@@ -555,8 +556,8 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random
   body := body ++ (← encodeVector8 cfg.legacySessionId)
-  body := body ++ (← encodeVector16 (appendUInt16 ByteArray.empty
-    tlsChaCha20Poly1305Sha256))
+  body := body ++ (← encodeVector16 (appendUInt16
+    (appendUInt16 ByteArray.empty tlsAes128GcmSha256) tlsChaCha20Poly1305Sha256))
   body := body ++ (← encodeVector8 (ByteArray.empty.push 0))
   body := body ++ (← encodeVector16 extensions)
   frame clientHelloType body

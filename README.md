@@ -9,7 +9,7 @@
 > TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
 > ChaCha20-Poly1305):
 >
-> - `TLS_AES_128_GCM_SHA256` (and possibly `TLS_AES_256_GCM_SHA384`);
+> - `TLS_AES_256_GCM_SHA384`, possibly (the client already offers `TLS_AES_128_GCM_SHA256`);
 > - the RFC 8446 exporter;
 > - client-side HelloRetryRequest processing.
 >
@@ -207,7 +207,7 @@ Four Bazel packages:
   `Chain.checkIssuer_verifies` carry retention to the trust boundary: the
   bytes handed to certificate signature verification are exactly the
   TBSCertificate slice parsed out of the presented DER.
-- **`Tls/`** — the sans-I/O protocol core: ChaCha20-Poly1305 record layer
+- **`Tls/`** — the sans-I/O protocol core: ChaCha20-Poly1305 and AES-128-GCM record layer
   with KeyUpdate, handshake codecs for both roles (including
   HelloRetryRequest, ALPN, SNI), and the client (`Tls.Client`) and server
   (`Tls.Server`) state machines. `Tls.Record.Laws` proves kernel-checked
@@ -355,9 +355,16 @@ Four Bazel packages:
 
 Implemented and negotiated:
 
-- **Cipher suite**: `TLS_CHACHA20_POLY1305_SHA256` — deliberately the single
-  suite whose every primitive is portable scalar C in HACL\* (no per-CPU
-  assembly), so the build is identical on x86-64 and arm64.
+- **Cipher suites**: the server negotiates only `TLS_CHACHA20_POLY1305_SHA256`
+  — deliberately the single suite whose every primitive is portable scalar C
+  in HACL\* (no per-CPU assembly), so the build is identical on x86-64 and
+  arm64. The client offers `TLS_AES_128_GCM_SHA256` first and then
+  `TLS_CHACHA20_POLY1305_SHA256`, because Siemens S7-1200/1500 PLCs refuse
+  ChaCha20-Poly1305. HACL\* has AES-GCM only as x86-64/POWER assembly, so
+  AES-128-GCM is the pure-Lean `TLS13.AesGcm`: tested against FIPS 197, Go's
+  GCM cases, OpenSSL and the RFC 8448 records, but **not verified and not
+  constant-time** (table S-box, branching GHASH). Prefer ChaCha20-Poly1305
+  where the peer allows it.
 - **Key exchange**: X25519 preferred; P-256 available when configured.
 - **Server authentication**: Ed25519 (the server signs CertificateVerify
   with a raw Ed25519 key). Clients accept CertificateVerify signatures with
@@ -395,7 +402,7 @@ Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
 0-RTT, the exporter and resumption secrets, post-handshake client authentication,
-AES-GCM suites, client-side HelloRetryRequest processing, and post-quantum
+AES-GCM on the server side, AES-256-GCM, client-side HelloRetryRequest processing, and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
 *negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 +
@@ -505,7 +512,9 @@ TLS13 / Tls / Test                    pure Lean
 An assurance-minded reader should count, beyond the Lean protocol code
 itself: the two C shims; the fifteen pinned HACL\* translation units (the
 agile HMAC core links the full hash family, so MD5/SHA-1/Blake2/SHA-3
-objects are present though unused); the Lean compiler and runtime, including
+objects are present though unused); the pure-Lean AES-128-GCM
+(`TLS13.AesGcm`), which carries no proof and is not constant-time; the Lean
+compiler and runtime, including
 the `Nat` big-integer backend used by the pure-Lean RSA verifier (public
 operands only — it is deliberately exact-and-clear rather than
 constant-time); and the Bazel/Nix toolchain pins. Secret-bearing state has
@@ -563,14 +572,15 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs ten hermetic, offline suites plus the three assurance
+`bazel test //...` runs twelve hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
 | --- | --- |
 | `hacl_kat_test` | Coverage for every binding, using published vectors where available: SHA-2 (FIPS 180), HMAC (RFC 4231), HKDF (RFC 5869), X25519 (RFC 7748), P-256 ECDH (RFC 5903), ChaCha20-Poly1305 (RFC 8439) + tamper detection, Ed25519 (RFC 8032), ECDSA roundtrip, and broad RFC 8448 key-schedule checkpoints plus a hand-encoded `HkdfLabel`; it also exercises HKDF's expansion ceiling and rejects malformed X25519/AEAD dimensions at the FFI boundary |
 | `tls_handshake_test` | Wire codecs against a GREASE-laden, fragmented, reordered ClientHello; record reassembly across TCP boundaries; missing-extension and duplicate-extension alerts; the full HelloRetryRequest flow |
-| `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it |
+| `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it, under both AEADs |
+| `aes_gcm_test` | AES-128-GCM: the FIPS 197 C.1 block, the AES-128 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
@@ -627,7 +637,7 @@ them into every executable as the `haclstar` `extern_lib`:
 
 ```sh
 lake build        # the Tls library and everything it imports
-lake test         # builds and runs the eleven test executables
+lake test         # builds and runs the twelve test executables
 ```
 
 `lake test` runs the same suites as `bazel test //...` except the assurance

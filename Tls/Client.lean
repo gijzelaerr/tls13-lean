@@ -210,6 +210,8 @@ structure State where
   serverHandshakeTrafficSecret? : Option ByteArray := none
   readKeys? : Option Record.TrafficKeys := none
   writeKeys? : Option Record.TrafficKeys := none
+  /-- The record AEAD of the cipher suite the ServerHello selected. -/
+  aead : Record.Aead := .chacha20Poly1305
   /-- Number of application write-key generations installed by KeyUpdate.
   The initial application traffic secret is generation zero. -/
   sendingKeyUpdates : Nat := 0
@@ -410,7 +412,8 @@ def start (config : Config) : Except Error Output := do
     x25519Private := config.x25519Private
     p256Private := config.p256Private
     legacySessionId := config.legacySessionId
-    offeredCipherSuites := #[Handshake.tlsChaCha20Poly1305Sha256]
+    offeredCipherSuites :=
+      #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
     offeredKeyShareGroups :=
       if config.p256Private.isSome then
         #[.x25519, .secp256r1]
@@ -422,12 +425,18 @@ def start (config : Config) : Except Error Output := do
   }
   pure { state, wireBytes }
 
+/-- The record AEAD of a TLS 1.3 cipher suite this client can offer. -/
+def aeadOfCipherSuite? (suite : UInt16) : Option Record.Aead :=
+  if suite == Handshake.tlsAes128GcmSha256 then some .aes128Gcm
+  else if suite == Handshake.tlsChaCha20Poly1305Sha256 then some .chacha20Poly1305
+  else none
+
 /-- The ServerHello checks that touch no key state: the session-id echo, and the
 requirement that the selected cipher suite and key-share group are ones this
 connection's ClientHello actually offered. Factored out of `acceptServerHello`
 so that function stays a short chain of binds the engine laws can walk. -/
 private def checkServerHello (state : State) (hello : Handshake.ServerHello) :
-    Except Error Unit := do
+    Except Error Record.Aead := do
   unless hello.legacySessionIdEcho == state.legacySessionId do
     throw (.illegalParameter
       "ServerHello legacy_session_id_echo does not match ClientHello")
@@ -438,6 +447,9 @@ private def checkServerHello (state : State) (hello : Handshake.ServerHello) :
     throw (.illegalParameter
       s!"server selected key-share group {hello.selectedGroup.toUInt16} \
         that the client did not offer")
+  let some aead := aeadOfCipherSuite? hello.cipherSuite
+    | throw (.illegalParameter s!"cipher suite {hello.cipherSuite} has no record AEAD")
+  pure aead
 
 /-- Accept the ServerHello: check the echoed session id and the negotiated
 parameters, complete the key exchange, and install the RFC 8446 §7.1 handshake
@@ -449,7 +461,7 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
   unless state.phase == .waitingServerHello do
     throw (.unexpectedHandshake state.phase message.msgType)
   let hello ← liftHandshake (Handshake.parseServerHello message)
-  checkServerHello state hello
+  let aead ← checkServerHello state hello
   let sharedSecret ← match hello.selectedGroup with
     | .x25519 =>
       let some sharedSecret :=
@@ -475,10 +487,11 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
     TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" transcriptHash
   let serverTrafficSecret :=
     TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" transcriptHash
-  let writeKeys ← liftRecord (Record.deriveTrafficKeys clientTrafficSecret)
-  let readKeys ← liftRecord (Record.deriveTrafficKeys serverTrafficSecret)
+  let writeKeys ← liftRecord (Record.deriveTrafficKeys aead clientTrafficSecret)
+  let readKeys ← liftRecord (Record.deriveTrafficKeys aead serverTrafficSecret)
   pure {
     state with
+    aead
     phase := .waitingEncryptedExtensions
     handshakeBuffered := ByteArray.empty
     transcript
@@ -563,8 +576,10 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" transcriptHash
   let serverApplicationSecret :=
     TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" transcriptHash
-  let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys clientApplicationSecret)
-  let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret)
+  let clientApplicationKeys ←
+    liftRecord (Record.deriveTrafficKeys state.aead clientApplicationSecret)
+  let serverApplicationKeys ←
+    liftRecord (Record.deriveTrafficKeys state.aead serverApplicationSecret)
 
   let clientHandshakeSecret ← requireClientHandshakeTrafficSecret state
   verifyServerIdentity state

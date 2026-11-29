@@ -615,8 +615,8 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
     TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" serverHelloHash
   let serverHandshakeSecret :=
     TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" serverHelloHash
-  let serverWriteKeys ← liftRecord (Record.deriveTrafficKeys serverHandshakeSecret)
-  let clientReadKeys ← liftRecord (Record.deriveTrafficKeys clientHandshakeSecret)
+  let serverWriteKeys ← liftRecord (Record.deriveTrafficKeys .chacha20Poly1305 serverHandshakeSecret)
+  let clientReadKeys ← liftRecord (Record.deriveTrafficKeys .chacha20Poly1305 clientHandshakeSecret)
 
   -- EncryptedExtensions (ALPN) and Certificate.
   let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocols
@@ -654,8 +654,8 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
     TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" finishedHash
   let clientApplicationSecret :=
     TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" finishedHash
-  let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret)
-  let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys clientApplicationSecret)
+  let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys .chacha20Poly1305 serverApplicationSecret)
+  let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys .chacha20Poly1305 clientApplicationSecret)
 
   -- Seal EE‖Cert‖CertVerify‖Finished as protected handshake, after the
   -- plaintext ServerHello (and a compatibility CCS when the client used a
