@@ -6,7 +6,7 @@ import HaclStar.Sha256
 import Tls.Client
 
 /-!
-`tls13-s7probe HOST PORT [--sha256]`: open an S7CommPlus TLS session to a
+`tls13-s7probe HOST PORT [--sha256] [--hrr]`: open an S7CommPlus TLS session to a
 Siemens S7-1200/1500 PLC with this package's TLS 1.3 client, entirely over
 Lean sockets (no OpenSSL), and report what was negotiated.
 
@@ -19,6 +19,11 @@ Lean sockets (no OpenSSL), and report what was negotiated.
    certificate chain is **not** validated (PLC certificates are self-signed);
    the server's CertificateVerify signature still is, and the SHA-256 of the leaf
    certificate is printed for comparison.
+   With `--hrr` the first ClientHello still lists X25519 and P-256 in
+   supported_groups but sends an empty key_share, so the PLC must answer with a
+   HelloRetryRequest. The client then sends a second ClientHello with the share
+   for the group the PLC chose (and its cookie, if any), over the
+   `message_hash` transcript.
 4. An S7CommPlus CreateObject as application data, printing the first 64 bytes
    of the reply.
 5. The negotiated suite and group, whether the server sent a HelloRetryRequest,
@@ -124,6 +129,8 @@ structure Observed where
   decoder : Record.Decoder := {}
   serverHello : Option Handshake.ServerHello := none
   helloRetryRequest : Bool := false
+  /-- The group and cookie presence of the HelloRetryRequest, if one passed. -/
+  retry : Option (Handshake.NamedGroup × Bool) := none
 
 /-- Inspect plaintext handshake records for the ServerHello or a HelloRetryRequest. -/
 def observe (seen : Observed) (tls : ByteArray) : Observed := Id.run do
@@ -137,6 +144,9 @@ def observe (seen : Observed) (tls : ByteArray) : Observed := Id.run do
         if let .ok (message, _) := Handshake.decodeOne record.fragment then
           if Handshake.isHelloRetryRequest message then
             seen := { seen with helloRetryRequest := true }
+            if let .ok hrr := Handshake.parseHelloRetryRequest message then
+              seen := { seen with retry := some (hrr.selectedGroup,
+                hrr.extensions.any (·.extensionType == Handshake.cookieExtension)) }
           else if let .ok hello := Handshake.parseServerHello message then
             seen := { seen with serverHello := some hello }
     return seen
@@ -160,6 +170,8 @@ partial def pump (t : Transport) (state : Client.State) (seen : Observed)
         sendTls t output.wireBytes
     fail s!"TLS: {failure.error}"
   | .ok output =>
+    if !state.helloRetried && output.state.helloRetried then
+      log s!"HelloRetryRequest received; ClientHello2 sent ({output.wireBytes.size} TLS bytes)"
     sendTls t output.wireBytes
     pump t output.state seen (received ++ output.plaintext) done
 
@@ -182,7 +194,7 @@ def resolve (host : String) (port : UInt16) : IO Std.Net.SocketAddress := do
   | .v4 addr => pure (Std.Net.SocketAddress.v4 { addr, port })
   | .v6 addr => pure (Std.Net.SocketAddress.v6 { addr, port })
 
-def probe (host : String) (port : Nat) : IO Unit := do
+def probe (host : String) (port : Nat) (forceHrr : Bool) : IO Unit := do
     let address ← resolve host port.toUInt16
     let socket ← TCP.Socket.Client.mk
     (socket.connect address).block
@@ -206,11 +218,14 @@ def probe (host : String) (port : Nat) : IO Unit := do
     let output ← match Client.start {
         clientRandom := ← random 32
         x25519Private := ← random 32
-        p256Private := some (← randomP256Scalar) } with
+        p256Private := some (← randomP256Scalar)
+        x25519KeyShare := !forceHrr
+        p256KeyShare := !forceHrr } with
       | .ok output => pure output
       | .error error => fail s!"TLS client start: {error}"
     sendTls t output.wireBytes
-    log s!"ClientHello sent ({output.wireBytes.size} TLS bytes)"
+    log s!"ClientHello sent ({output.wireBytes.size} TLS bytes{
+      if forceHrr then ", empty key_share to force a HelloRetryRequest" else ""})"
     let (t, state, seen, _) ← pump t output.state {} .empty fun state _ => state.connected
     log "TLS handshake complete"
 
@@ -227,7 +242,12 @@ def probe (host : String) (port : Nat) : IO Unit := do
       log s!"suite {suiteName hello.cipherSuite}"
       log s!"group {groupName hello.selectedGroup}"
     | none => log "suite/group unknown (ServerHello not observed)"
-    log s!"HRR {if seen.helloRetryRequest then "yes" else "no"}"
+    match seen.retry with
+    | some (group, cookie) =>
+      log s!"HRR yes (group {groupName group}, cookie {if cookie then "yes" else "no"})"
+    | none => log s!"HRR {if seen.helloRetryRequest || state.helloRetried then "yes" else "no"}"
+    if forceHrr && !state.helloRetried then
+      fail "--hrr: the handshake completed without a HelloRetryRequest"
     match state.leafCertificate? with
     | some der => log s!"cert SHA-256 {hex (HaclStar.sha256 der)} ({der.size} bytes DER)"
     | none => log "no leaf certificate"
@@ -241,13 +261,14 @@ def probe (host : String) (port : Nat) : IO Unit := do
 
 def main (args : List String) : IO UInt32 := do
   -- The fingerprint is always printed; `--sha256` is accepted for scripts that pass it.
-  let positional := args.filter (· ≠ "--sha256")
+  let forceHrr := args.contains "--hrr"
+  let positional := args.filter fun arg => arg ≠ "--sha256" && arg ≠ "--hrr"
   let [host, portText] := positional
-    | IO.eprintln "usage: tls13-s7probe HOST PORT [--sha256]"; return 2
+    | IO.eprintln "usage: tls13-s7probe HOST PORT [--sha256] [--hrr]"; return 2
   let some port := portText.toNat?
     | IO.eprintln s!"invalid port {portText}"; return 2
   try
-    probe host port
+    probe host port forceHrr
     return 0
   catch error =>
     IO.eprintln s!"tls13-s7probe: {error}"

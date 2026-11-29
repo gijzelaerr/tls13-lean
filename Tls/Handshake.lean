@@ -459,6 +459,10 @@ structure ClientHelloConfig where
   /-- Advertise P-256 in supported_groups even without a P-256 share, so that a
   server that wants P-256 answers with a HelloRetryRequest. -/
   p256Advertised : Bool := false
+  /-- Send the X25519 share in key_share (X25519 is always in supported_groups).
+  With this false and no `p256PublicKey`, key_share is empty, which forces any
+  server into a HelloRetryRequest. -/
+  x25519KeyShare : Bool := true
   deriving Inhabited
 
 /-- Encode a client ALPN offer: a ProtocolNameList of length-prefixed names. -/
@@ -494,10 +498,12 @@ private def signatureAlgorithmsClientExtension : Except String ByteArray := do
   ].foldl appendUInt16 ByteArray.empty
   encodeExtension signatureAlgorithmsExtension (← encodeVector16 algorithms)
 
-private def keyShareClientExtension (x25519PublicKey : ByteArray)
+private def keyShareClientExtension (x25519PublicKey : Option ByteArray)
     (p256PublicKey : Option ByteArray) : Except String ByteArray := do
-  let mut entries :=
-    appendUInt16 ByteArray.empty x25519Group ++ (← encodeVector16 x25519PublicKey)
+  let mut entries := ByteArray.empty
+  if let some publicKey := x25519PublicKey then
+    entries := entries ++ appendUInt16 ByteArray.empty x25519Group ++
+      (← encodeVector16 publicKey)
   if let some publicKey := p256PublicKey then
     entries := entries ++ appendUInt16 ByteArray.empty secp256r1Group ++
       (← encodeVector16 publicKey)
@@ -553,7 +559,8 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
     (← supportedGroupsClientExtension (cfg.p256PublicKey.isSome || cfg.p256Advertised))
   extensions := extensions ++ (← signatureAlgorithmsClientExtension)
   extensions := extensions ++
-    (← keyShareClientExtension cfg.x25519PublicKey cfg.p256PublicKey)
+    (← keyShareClientExtension (if cfg.x25519KeyShare then some cfg.x25519PublicKey else none)
+      cfg.p256PublicKey)
   extensions := extensions ++ (← serverNameExtensionBytes cfg.serverName)
   extensions := extensions ++ (← alpnExtensionBytes cfg.alpnProtocols)
 

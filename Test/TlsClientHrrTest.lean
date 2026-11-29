@@ -66,12 +66,14 @@ private def record (message : Handshake.Message) : ByteArray :=
   | .ok bytes => bytes
   | .error _ => .empty
 
-private def startClient (p256 : Bool := true) : IO (Client.State × Handshake.Message) := do
+private def startClient (p256 : Bool := true) (x25519Share : Bool := true) :
+    IO (Client.State × Handshake.Message) := do
   match Client.start {
       clientRandom := fill 32 0x51
       x25519Private := fill 32 0x52
       p256Private := if p256 then some p256Private else none
       p256KeyShare := false
+      x25519KeyShare := x25519Share
       legacySessionId := sessionId
       serverName := some "plc.example" } with
   | .error error => throw (IO.userError s!"start: {error}")
@@ -190,8 +192,33 @@ private def refusals : IO Unit := do
   expectError "retry to P-256 when the client did not offer it"
     (Client.feed noP256 (record (hrrMessage 0x0017))) isIllegal
 
+/-- With an empty first key_share (`x25519KeyShare := false`, as the probe's
+`--hrr` sends), a retry to either advertised group is legal and the second
+ClientHello carries that group's share. -/
+private def emptyShareRetry : IO Unit := do
+  for (groupId, group) in [(0x001d, Handshake.NamedGroup.x25519), (0x0017, .secp256r1)] do
+    let (state, ch1Message) ← startClient (x25519Share := false)
+    let ch1 ← parseHello ch1Message
+    check "first ClientHello key_share is not empty" ch1.keyShares.isEmpty
+    check "first ClientHello does not advertise both groups"
+      (ch1.supportedGroups == #[.x25519, .secp256r1])
+    match Client.feed state (record (hrrMessage groupId)) with
+    | .error error => throw (IO.userError s!"retry to {groupId} after an empty key_share: {error}")
+    | .ok output =>
+      let ch2 ← parseHello (← onlyMessage output.wireBytes)
+      let expected := match group with
+        | .x25519 => HaclStar.X25519.base (fill 32 0x52)
+        | .secp256r1 => (HaclStar.P256.publicKey p256Private).getD .empty
+      check s!"second ClientHello share for {groupId}"
+        (ch2.keyShares.size == 1 && ch2.keyShares[0]!.group == group &&
+          ch2.keyShares[0]!.keyExchange == expected)
+      match Server.checkRetryClientHello ch1 ch2 group with
+      | .ok () => pure ()
+      | .error error => throw (IO.userError s!"server refuses the retry to {groupId}: {error}")
+
 def main : IO Unit := do
   retryToP256
   cookieEcho
   refusals
+  emptyShareRetry
   IO.println "client HelloRetryRequest: retry, cookie echo and refusals passed"

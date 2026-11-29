@@ -12,6 +12,8 @@ openssl s_server -accept 8443 -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 \
 lake exe tls-external-client 8443
 ```
 
+With `--empty-key-share` the first key_share is empty (X25519 and P-256 stay in
+supported_groups), so every server must retry to the group it prefers.
 With `--p256-retry` the client advertises P-256 without a first-flight share,
 so a P-256-only server (`-groups P-256`) must answer with a HelloRetryRequest.
 
@@ -55,7 +57,8 @@ def main (args : List String) : IO Unit := do
       clientRandom := fill 32 0x51
       x25519Private := fill 32 0x52
       p256Private := some (fill 32 0x53)
-      p256KeyShare := !args.contains "--p256-retry"
+      p256KeyShare := !(args.contains "--p256-retry" || args.contains "--empty-key-share")
+      x25519KeyShare := !args.contains "--empty-key-share"
       serverName := some "localhost" } with
     | .ok output => pure output
     | .error error => throw (IO.userError s!"TLS client start: {error}")
