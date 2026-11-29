@@ -153,6 +153,11 @@ lean_exe «x509-signature-test» where root := `Test.X509SignatureTest
 Not part of `lake test`. -/
 lean_exe «tls-external-server» where root := `Test.TlsExternalServer
 
+/-- `tls13-s7probe HOST PORT [--sha256]`: an S7CommPlus TLS session to a Siemens
+S7-1200/1500 PLC over ISO-on-TCP, through this package's client. Not part of
+`lake test`. -/
+lean_exe «tls13-s7probe» where root := `Tools.S7Probe
+
 /-- A one-shot TLS client for manual checks against an external server, such as
 `openssl s_server`. Not part of `lake test`. -/
 lean_exe «tls-external-client» where root := `Test.TlsExternalClient
