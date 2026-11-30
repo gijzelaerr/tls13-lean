@@ -50,6 +50,12 @@ structure Config where
   sent in a second ClientHello if the server asks for it with a
   HelloRetryRequest. -/
   p256KeyShare : Bool := true
+  /-- TLS 1.3 cipher suites to offer, in preference order: any of
+  `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` and
+  `TLS_AES_256_GCM_SHA384`. The default leaves out AES-256, which a server
+  preferring it (as Siemens PLCs do) would otherwise select. -/
+  cipherSuites : Array UInt16 :=
+    #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
   /-- Whether the first ClientHello carries the X25519 share. X25519 stays in
   supported_groups either way. With this and `p256KeyShare` both false, the
   first key_share is empty, so the server must send a HelloRetryRequest naming
@@ -116,6 +122,7 @@ inductive Error where
   | connectionClosed
   | invalidExporterRequest (message : String)
   | unsupportedExtension (extensionType : UInt16)
+  | invalidCipherSuites (message : String)
   | internalState (message : String)
   deriving Repr, Inhabited
 
@@ -163,6 +170,7 @@ def render : Error → String
       s!"TLS connection is not ready for application data (waiting for {phase.render})"
   | .connectionClosed => "TLS connection is closed"
   | .invalidExporterRequest message => s!"invalid TLS exporter request: {message}"
+  | .invalidCipherSuites message => s!"invalid cipher suite configuration: {message}"
   | .unsupportedExtension extensionType =>
       s!"server sent extension {extensionType} that the client did not offer"
   | .internalState message => s!"invalid internal TLS client state: {message}"
@@ -400,10 +408,27 @@ private def checkIdentity (config : Config) : Except Error Unit := do
     unless config.peerAuth.isSome do
       throw (.badCertificate "client identity requires pre-disclosure server verification")
 
+/-- The record AEAD of a TLS 1.3 cipher suite this client can offer. -/
+def aeadOfCipherSuite? (suite : UInt16) : Option Record.Aead :=
+  if suite == Handshake.tlsAes128GcmSha256 then some .aes128Gcm
+  else if suite == Handshake.tlsChaCha20Poly1305Sha256 then some .chacha20Poly1305
+  else if suite == Handshake.tlsAes256GcmSha384 then some .aes256Gcm
+  else none
+
+/-- The configured cipher suites are a nonempty list of suites this client
+implements. -/
+private def checkCipherSuites (config : Config) : Except Error Unit := do
+  if config.cipherSuites.isEmpty then
+    throw (.invalidCipherSuites "no cipher suite to offer")
+  for suite in config.cipherSuites do
+    unless (aeadOfCipherSuite? suite).isSome do
+      throw (.invalidCipherSuites s!"cannot offer cipher suite {suite}")
+
 /-- Create ClientHello and initial state from fresh caller-provided entropy.
 Credentials require an explicit server-verification policy. -/
 def start (config : Config) : Except Error Output := do
   checkIdentity config
+  checkCipherSuites config
   unless config.clientRandom.size == 32 do
     throw (.invalidEntropy "ClientHello random" 32 config.clientRandom.size)
   unless config.x25519Private.size == 32 do
@@ -434,6 +459,7 @@ def start (config : Config) : Except Error Output := do
     legacySessionId := config.legacySessionId
     alpnProtocols := config.alpnProtocols
     p256Advertised := p256PublicKey.isSome
+    cipherSuites := config.cipherSuites
     x25519KeyShare := config.x25519KeyShare
   }
   let hello ← liftHandshake <| Handshake.encodeClientHello helloConfig
@@ -444,8 +470,7 @@ def start (config : Config) : Except Error Output := do
     x25519Private := config.x25519Private
     p256Private := config.p256Private
     legacySessionId := config.legacySessionId
-    offeredCipherSuites :=
-      #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
+    offeredCipherSuites := config.cipherSuites
     offeredKeyShareGroups :=
       (if config.x25519KeyShare then #[.x25519] else #[]) ++
         (if shareP256 then #[.secp256r1] else #[])
@@ -457,12 +482,6 @@ def start (config : Config) : Except Error Output := do
     peerAuth := config.peerAuth
   }
   pure { state, wireBytes }
-
-/-- The record AEAD of a TLS 1.3 cipher suite this client can offer. -/
-def aeadOfCipherSuite? (suite : UInt16) : Option Record.Aead :=
-  if suite == Handshake.tlsAes128GcmSha256 then some .aes128Gcm
-  else if suite == Handshake.tlsChaCha20Poly1305Sha256 then some .chacha20Poly1305
-  else none
 
 /-- The ServerHello checks that touch no key state: the session-id echo, and the
 requirement that the selected cipher suite and key-share group are ones this

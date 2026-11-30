@@ -70,6 +70,8 @@ inductive Aead where
   | chacha20Poly1305
   /-- `TLS_AES_128_GCM_SHA256`, via the pure-Lean `TLS13.AesGcm`. -/
   | aes128Gcm
+  /-- `TLS_AES_256_GCM_SHA384`, via the pure-Lean `TLS13.AesGcm`. -/
+  | aes256Gcm
   deriving Repr, BEq, DecidableEq, Inhabited
 
 namespace Aead
@@ -79,21 +81,25 @@ secrets. -/
 @[expose] def hash : Aead → TLS13.KeySchedule.Hash
   | .chacha20Poly1305 => .sha256
   | .aes128Gcm => .sha256
+  | .aes256Gcm => .sha384
 
 /-- RFC 8446 §7.3 `key_length`. -/
 @[expose] def keyLength : Aead → Nat
   | .chacha20Poly1305 => 32
   | .aes128Gcm => 16
+  | .aes256Gcm => 32
 
 /-- AEAD-Encrypt, returning `ciphertext ‖ tag`. -/
 def encrypt : Aead → (key nonce aad plaintext : ByteArray) → ByteArray
   | .chacha20Poly1305 => HaclStar.ChaCha20Poly1305.encrypt
   | .aes128Gcm => TLS13.AesGcm.encrypt
+  | .aes256Gcm => TLS13.AesGcm.encrypt
 
 /-- AEAD-Decrypt of `ciphertext ‖ tag`; `none` when authentication fails. -/
 def decrypt : Aead → (key nonce aad ctAndTag : ByteArray) → Option ByteArray
   | .chacha20Poly1305 => HaclStar.ChaCha20Poly1305.decrypt
   | .aes128Gcm => TLS13.AesGcm.decrypt
+  | .aes256Gcm => TLS13.AesGcm.decrypt
 
 end Aead
 

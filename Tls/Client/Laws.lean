@@ -797,6 +797,7 @@ private theorem start_phase_readKeys {config : Config} {out : Output}
   unfold start at h
   simp only [pure_bind] at h
   obtain ⟨_, _, h⟩ := except_bind_ok_inv h
+  obtain ⟨_, _, h⟩ := except_bind_ok_inv h
   obtain ⟨_, h⟩ := unless_ok h
   obtain ⟨_, h⟩ := unless_ok h
   split at h <;>

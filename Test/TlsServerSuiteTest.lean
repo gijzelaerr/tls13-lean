@@ -63,6 +63,29 @@ private def exchange (label : String) (client : Client.State) (server : Server.S
   let atClient ← clientResult label (Client.feed up.state down.wireBytes)
   check s!"{label}: client read {atClient.plaintext.size} bytes" (atClient.plaintext == "pong".toUTF8)
 
+/-- The client asks for a KeyUpdate with `update_requested`; the server answers
+with its own. Both directions then move to the RFC 8446 §7.2 successor
+secrets (48 bytes under SHA-384), and application data must still flow. -/
+private def keyUpdate (label : String) (client : Client.State) (server : Server.State) :
+    IO (Client.State × Server.State) := do
+  let some keys := client.writeKeys? | throw (IO.userError s!"{label}: no client write keys")
+  let message ← match Handshake.encodeKeyUpdate .updateRequested with
+    | .ok message => pure message
+    | .error error => throw (IO.userError error)
+  let (advanced, wire) ← match Record.«seal» keys .handshake message.encoded with
+    | .ok sealed => pure sealed
+    | .error error => throw (IO.userError s!"{label}: seal KeyUpdate: {error}")
+  let updated ← match advanced.update with
+    | .ok updated => pure updated
+    | .error error => throw (IO.userError s!"{label}: update: {error}")
+  check s!"{label}: updated secret has the suite's hash length"
+    (updated.secret.size == keys.aead.hash.length)
+  let atServer ← serverResult label (Server.feed server wire)
+  check s!"{label}: server sent no KeyUpdate response" (!atServer.wireBytes.isEmpty)
+  let atClient ← clientResult label
+    (Client.feed { client with writeKeys? := some updated } atServer.wireBytes)
+  return (atClient.state, atServer.state)
+
 def main : IO Unit := do
   let pem ← IO.FS.readFile "Test/Fixtures/Tls/server_cert.pem"
   let certificates ← match TLS13.X509.PEM.decodeCertificates pem with
@@ -107,6 +130,36 @@ def main : IO Unit := do
       client.aead == .aes128Gcm && server.groupSelected == some .x25519)
   exchange "retry" client server
 
+  -- TLS_AES_256_GCM_SHA384: the SHA-384 key schedule end to end, a KeyUpdate
+  -- at 48 bytes, and a HelloRetryRequest whose message_hash is SHA-384.
+  let aes256Client := { clientConfig with
+    cipherSuites := #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256] }
+  let aes256Server := { serverConfig with cipherSuites := #[Handshake.tlsAes256GcmSha384] }
+  let (client, server) ← handshake "AES-256" aes256Client aes256Server
+  check "AES-256: did not select TLS_AES_256_GCM_SHA384"
+    (server.cipherSuiteSelected == some Handshake.tlsAes256GcmSha384 &&
+      client.aead == .aes256Gcm && client.aead.hash == .sha384)
+  check "AES-256: exporter length"
+    (match Client.exportKeyingMaterial client "EXPORTER-tls13-lean-test" 48 with
+      | .ok material => material.size == 48
+      | .error _ => false)
+  exchange "AES-256" client server
+  let (client, server) ← keyUpdate "AES-256 KeyUpdate" client server
+  exchange "AES-256 after KeyUpdate" client server
+  let (client, server) ← handshake "AES-256 retry"
+    { aes256Client with
+      p256Private := some (fill 32 0x53), x25519KeyShare := false, p256KeyShare := true }
+    aes256Server
+  check "AES-256 retry: no HelloRetryRequest" client.helloRetried
+  check "AES-256 retry: suite changed across the HelloRetryRequest"
+    (server.cipherSuiteSelected == some Handshake.tlsAes256GcmSha384 && client.aead == .aes256Gcm)
+  exchange "AES-256 retry" client server
+
+  -- An offer the client cannot run is refused before anything is sent.
+  match Client.start { clientConfig with cipherSuites := #[0x1304] } with
+  | .error (.invalidCipherSuites _) => pure ()
+  | _ => throw (IO.userError "client offered an unsupported suite")
+
   let start ← clientResult "no common suite" (Client.start clientConfig)
   match Server.feed (Server.start { serverConfig with cipherSuites := #[0x1302] })
       start.wireBytes with
@@ -114,4 +167,4 @@ def main : IO Unit := do
   | .error error => throw (IO.userError s!"no common suite: wrong error {error}")
   | .ok _ => throw (IO.userError "no common suite: accepted")
 
-  IO.println "server cipher-suite selection: preference, AES-128-GCM, retry and refusal passed"
+  IO.println "cipher-suite selection: preference, AES-128-GCM, AES-256-GCM-SHA384 (KeyUpdate, retry), refusals passed"

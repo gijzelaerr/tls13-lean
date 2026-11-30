@@ -314,8 +314,8 @@ def main : IO Unit := do
 
   let noCipherMessage ← unwrap "frame no-overlap ClientHello"
     (makeClientHello (some richExtensions)
-      -- GREASE and TLS_AES_256_GCM_SHA384, which this server does not implement.
-      (cipherSuites := u16 0x0a0a ++ u16 0x1302))
+      -- GREASE and TLS_AES_128_CCM_SHA256, which this server does not implement.
+      (cipherSuites := u16 0x0a0a ++ u16 0x1304))
   let noCipherWire ← unwrapRecord "frame no-overlap ClientHello record"
     (Record.encodePlaintext .handshake noCipherMessage.encoded)
   expectNoCipher "server must report no cipher overlap"

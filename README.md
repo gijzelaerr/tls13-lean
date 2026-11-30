@@ -5,12 +5,9 @@
 > Apache-2.0 licence; the original work and its proofs are his, and changes made in this fork are
 > recorded in its commit history and pull requests. Issues and contributions are welcome here.
 >
-> Planned, driven by [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus), which needs
+> Driven by [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus), which needs
 > TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
-> ChaCha20-Poly1305):
->
-> - `TLS_AES_256_GCM_SHA384`: AES-256-GCM and the HKDF/HMAC-SHA384 bindings exist and are
->   tested; the key schedule and engines are still SHA-256-only, so the suite is not offered yet.
+> ChaCha20-Poly1305). `tls13-s7probe` (below) exercises this client against them.
 >
 > The status badges below still point at the archived original.
 
@@ -362,19 +359,24 @@ Four Bazel packages:
 
 Implemented and negotiated:
 
-- **Cipher suites**: the server picks the first suite in
-  `Server.Config.cipherSuites` that the client offers. The default is
-  `TLS_CHACHA20_POLY1305_SHA256`, then `TLS_AES_128_GCM_SHA256`. ChaCha20 comes
-  first because it is the one suite whose every primitive is portable scalar C
-  in HACL\* (no per-CPU assembly), so the build is identical on x86-64 and
-  arm64. The suite chosen for the first ClientHello is kept across a
-  HelloRetryRequest. The client offers `TLS_AES_128_GCM_SHA256` first and then
-  `TLS_CHACHA20_POLY1305_SHA256`, because Siemens S7-1200/1500 PLCs refuse
-  ChaCha20-Poly1305. HACL\* has AES-GCM only as x86-64/POWER assembly, so
-  AES-128-GCM is the pure-Lean `TLS13.AesGcm`: tested against FIPS 197, Go's
-  GCM cases, OpenSSL and the RFC 8448 records, but **not verified and not
-  constant-time** (table S-box, branching GHASH). Prefer ChaCha20-Poly1305
-  where the peer allows it.
+- **Cipher suites**: `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`
+  and `TLS_AES_256_GCM_SHA384`. Every key-schedule function takes the suite's
+  hash (`TLS13.KeySchedule.Hash`), so the SHA-384 suite runs through the same
+  code and laws as the SHA-256 ones.
+  - **Server:** it picks the first suite in `Server.Config.cipherSuites` that
+    the client offers. The default order is ChaCha20-Poly1305, AES-128-GCM,
+    AES-256-GCM. ChaCha20 comes first because every primitive it uses is
+    portable scalar C in HACL\*, with no per-CPU assembly.
+  - **Client:** it offers `Client.Config.cipherSuites`, by default AES-128-GCM
+    then ChaCha20-Poly1305. Siemens S7-1200/1500 PLCs refuse
+    ChaCha20-Poly1305. AES-256-GCM is opt-in, because a server that prefers it,
+    as the PLCs do, would select it.
+  - **HelloRetryRequest:** the suite chosen for the first ClientHello is kept.
+  - **AES-GCM:** HACL\* has AES-GCM only as x86-64/POWER assembly, so
+    AES-GCM is the pure-Lean `TLS13.AesGcm`. It is tested against FIPS 197,
+    Go's GCM cases, OpenSSL and the RFC 8448 records, but **not verified and
+    not constant-time** (table S-box, branching GHASH). Prefer
+    ChaCha20-Poly1305 where the peer allows it.
 - **Key exchange**: X25519 preferred; P-256 available when configured.
 - **Server authentication**: Ed25519 (the server signs CertificateVerify
   with a raw Ed25519 key). Clients accept CertificateVerify signatures with
@@ -426,11 +428,10 @@ Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
 0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
-`TLS_AES_256_GCM_SHA384` (its primitives exist, but the key schedule and the
-engines are SHA-256-only), and post-quantum
+and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
-*negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 or AES-128-GCM +
+*negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 or AES-GCM +
 X25519/P-256 + Ed25519 — algorithms implemented by the clients in the interop
 gate), but its *acceptance* follows RFC 9846's select-from-overlap rule:
 unknown cipher suites, groups, signature schemes, GREASE values, and
@@ -607,9 +608,9 @@ audits above:
 | `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it, under both AEADs |
 | `aes_gcm_test` | AES-128-GCM and AES-256-GCM: the FIPS 197 C.1 and C.3 blocks, the AES-128 and AES-256 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
 | `sha384_kat_test` | HMAC-SHA384 against RFC 4231 and HKDF-SHA384 extract/expand against OpenSSL, up to the 255 × 48-byte maximum and refusal above it |
-| `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
+| `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five SHA-256 and five SHA-384 `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
 | `tls_client_hrr_test` | Client HelloRetryRequest: the second ClientHello carries exactly the requested P-256 share and passes the server's strict retry checks; the `message_hash` transcript; cookie echo; refusal of a second HRR, an already-shared or unoffered group, an unoffered suite, a changed session id, an unoffered extension and a malformed cookie; and a following ServerHello that changes group or suite |
-| `tls_server_suite_test` | Server cipher-suite selection, client ↔ server: the default preference negotiates ChaCha20-Poly1305; AES-only and AES-first select AES-128-GCM, with application data both ways; the suite chosen at the first ClientHello carries across a HelloRetryRequest; and no common suite is refused |
+| `tls_server_suite_test` | Cipher-suite selection, client ↔ server: the default preference negotiates ChaCha20-Poly1305; AES-only and AES-first select AES-128-GCM; `TLS_AES_256_GCM_SHA384` end to end with a 48-byte KeyUpdate in both directions, the exporter, and a HelloRetryRequest (SHA-384 `message_hash`); the suite carries across a retry; and unsupported offers and no common suite are refused |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
@@ -698,6 +699,7 @@ session to a Siemens S7-1200/1500 PLC with this client, over Lean sockets:
 - **TLS:** TLS 1.3 runs inside COTP Data units. The PLC certificate is self-signed, so the probe skips chain and hostname validation, though CertificateVerify is still checked. It prints the certificate's SHA-256 so you can compare it by hand.
 - **Check and report:** it sends an S7CommPlus CreateObject, then prints the start of the reply, the negotiated suite and group, whether a HelloRetryRequest happened, and 32 bytes of the `EXPERIMENTAL-probe` exporter.
 - **`--hrr-empty` / `--hrr-p256only`:** the first ClientHello still lists X25519 and P-256 in supported_groups, but its key_share is empty (`Config.x25519KeyShare := false`, `p256KeyShare := false`) or holds only P-256 (`x25519KeyShare := false`). The empty form forces a HelloRetryRequest. The P-256-only form lets the PLC accept P-256 or retry to X25519. Either way it exercises the client's retry path against a real device, and the probe prints `HRR yes, selected <group>, cookie <yes|no>`.
+- **`--aes256`:** also offer `TLS_AES_256_GCM_SHA384`, first. The PLCs prefer it, so with this flag the session runs on the SHA-384 key schedule.
 
 ## Coverage summary
 
