@@ -64,6 +64,12 @@ structure Config where
   one the client also offers is selected. Empty disables ALPN. -/
   alpnProtocols : List String := []
   clientAuth : Option ClientAuthPolicy := none
+  /-- TLS 1.3 cipher suites in server preference order. The first one the
+  client also offers is selected. Supported: `TLS_CHACHA20_POLY1305_SHA256`
+  (HACL*) and `TLS_AES_128_GCM_SHA256` (the unverified, not constant-time
+  pure-Lean `TLS13.AesGcm`). -/
+  cipherSuites : Array UInt16 :=
+    #[Handshake.tlsChaCha20Poly1305Sha256, Handshake.tlsAes128GcmSha256]
   deriving Inhabited
 
 inductive Phase where
@@ -195,6 +201,8 @@ structure State where
   signingKey : ByteArray
   alpnProtocols : List String := []
   clientAuth : Option ClientAuthPolicy := none
+  /-- `Config.cipherSuites`, in server preference order. -/
+  cipherSuites : Array UInt16 := #[Handshake.tlsChaCha20Poly1305Sha256]
   clientCertificateReceived : Bool := false
   clientCertificateVerified : Bool := false
   pendingClientCertificates : Array TLS13.X509.Certificate := #[]
@@ -356,7 +364,25 @@ def start (config : Config) : State :=
     signingKey := config.signingKey
     alpnProtocols := config.alpnProtocols
     clientAuth := config.clientAuth
+    cipherSuites := config.cipherSuites
   }
+
+/-- The cipher suites this server implements. -/
+def supportedCipherSuites : Array UInt16 :=
+  #[Handshake.tlsChaCha20Poly1305Sha256, Handshake.tlsAes128GcmSha256]
+
+/-- The record AEAD of a selected suite (`cipherSuiteSelected`). -/
+def aeadOfSuite (suite : Option UInt16) : Record.Aead :=
+  if suite == some Handshake.tlsAes128GcmSha256 then .aes128Gcm else .chacha20Poly1305
+
+/-- The first suite in the server's preference order that the client offers
+and the server implements. -/
+private def selectCipherSuite (state : State) (hello : Handshake.ClientHello) :
+    Except Error UInt16 :=
+  match state.cipherSuites.find? (fun suite =>
+      supportedCipherSuites.contains suite && hello.cipherSuites.contains suite) with
+  | some suite => pure suite
+  | none => throw .noSupportedCipherSuite
 
 private def clientShare? (hello : Handshake.ClientHello) (group : Handshake.NamedGroup) :
     Option ByteArray :=
@@ -468,7 +494,7 @@ private def checkCommonOffers (hello : Handshake.ClientHello) : Except Error Uni
     throw (.missingRequiredExtension Handshake.keyShareExtension)
   unless hasExtension Handshake.signatureAlgorithmsExtension do
     throw (.missingRequiredExtension Handshake.signatureAlgorithmsExtension)
-  unless hello.cipherSuites.contains Handshake.tlsChaCha20Poly1305Sha256 do
+  unless hello.cipherSuites.any supportedCipherSuites.contains do
     throw .noSupportedCipherSuite
   unless hello.signatureAlgorithms.contains Handshake.ed25519 do
     throw .noSupportedSignatureScheme
@@ -605,7 +631,8 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
 
   -- ServerHello and handshake-traffic secrets.
   let serverHello ← liftHandshake
-    (Handshake.encodeServerHello state.serverRandom hello.legacySessionId group serverPublic)
+    (Handshake.encodeServerHello state.serverRandom hello.legacySessionId group serverPublic
+      (state.cipherSuiteSelected.getD Handshake.tlsChaCha20Poly1305Sha256))
   let earlySecret := TLS13.KeySchedule.earlySecret
   let handshakeSecret :=
     TLS13.KeySchedule.handshakeSecret earlySecret sharedSecret emptyTranscriptHash
@@ -615,8 +642,10 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
     TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" serverHelloHash
   let serverHandshakeSecret :=
     TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" serverHelloHash
-  let serverWriteKeys ← liftRecord (Record.deriveTrafficKeys serverHandshakeSecret)
-  let clientReadKeys ← liftRecord (Record.deriveTrafficKeys clientHandshakeSecret)
+  let serverWriteKeys ← liftRecord
+    (Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected) serverHandshakeSecret)
+  let clientReadKeys ← liftRecord
+    (Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected) clientHandshakeSecret)
 
   -- EncryptedExtensions (ALPN) and Certificate.
   let alpnSelected := selectAlpn state.alpnProtocols hello.alpnProtocols
@@ -654,8 +683,10 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
     TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" finishedHash
   let clientApplicationSecret :=
     TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" finishedHash
-  let serverApplicationKeys ← liftRecord (Record.deriveTrafficKeys serverApplicationSecret)
-  let clientApplicationKeys ← liftRecord (Record.deriveTrafficKeys clientApplicationSecret)
+  let serverApplicationKeys ← liftRecord
+    (Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected) serverApplicationSecret)
+  let clientApplicationKeys ← liftRecord
+    (Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected) clientApplicationSecret)
 
   -- Seal EE‖Cert‖CertVerify‖Finished as protected handshake, after the
   -- plaintext ServerHello (and a compatibility CCS when the client used a
@@ -691,7 +722,6 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
     clientHandshakeSecret? := if state.clientAuth.isSome then some clientHandshakeSecret else none
     alpnSelected := alpnSelected
     peerServerName := hello.serverName
-    cipherSuiteSelected := some Handshake.tlsChaCha20Poly1305Sha256
     groupSelected := some group
     retryGroup? := none
     retryHello? := none
@@ -704,7 +734,8 @@ def sendHelloRetryRequest (state : State) (message : Handshake.Message)
     (hello : Handshake.ClientHello) (group : Handshake.NamedGroup) :
     Except Error (State × ByteArray) := do
   let retry ← liftHandshake
-    (Handshake.encodeHelloRetryRequest hello.legacySessionId group)
+    (Handshake.encodeHelloRetryRequest hello.legacySessionId group
+      (state.cipherSuiteSelected.getD Handshake.tlsChaCha20Poly1305Sha256))
   let messageHash ← liftHandshake
     (Handshake.frame Handshake.messageHashType (HaclStar.sha256 message.encoded))
   let retryWire ← liftRecord (Record.encodePlaintext .handshake retry.encoded)
@@ -721,7 +752,6 @@ def sendHelloRetryRequest (state : State) (message : Handshake.Message)
     transcript := messageHash.encoded ++ retry.encoded
     retryGroup? := some group
     retryHello? := some hello
-    cipherSuiteSelected := some Handshake.tlsChaCha20Poly1305Sha256
     groupSelected := some group
     compatibilityCcsSent := sendCompatibilityCcs
   }, retryWire ++ ccsWire)
@@ -736,10 +766,15 @@ private def acceptClientHello (state : State) (message : Handshake.Message) :
   match state.phase with
   | .waitingClientHello =>
       let group ← selectGroup state hello
+      -- The suite is fixed here; after a HelloRetryRequest it carries over to
+      -- the ServerHello (RFC 8446 §4.1.4).
+      let suite ← selectCipherSuite state hello
       if (clientShare? hello group).isSome then
-        completeClientHello state hello group message.encoded
+        completeClientHello { state with cipherSuiteSelected := some suite } hello group
+          message.encoded
       else
-        sendHelloRetryRequest state message hello group
+        sendHelloRetryRequest { state with cipherSuiteSelected := some suite } message hello
+          group
   | .waitingSecondClientHello =>
       let some group := state.retryGroup?
         | throw (.internalState "retry phase has no requested group")

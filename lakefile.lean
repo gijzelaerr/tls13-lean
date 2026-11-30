@@ -13,7 +13,10 @@ Bazel builds the same sources and also runs the assurance audits
 -/
 
 package «tls13-lean» where
-  leanOptions := #[⟨`experimental.module, true⟩]
+  -- `backward.do.legacy`: many proofs walk the term that `do` notation
+  -- elaborates to. Lean v4.36.0 defaults to a new `do` elaborator; the legacy
+  -- one is what the nightly pinned for Bazel uses, and what the proofs follow.
+  leanOptions := #[⟨`experimental.module, true⟩, ⟨`backward.do.legacy, true⟩]
 
 /-! ## HACL* -/
 
@@ -105,6 +108,7 @@ lean_lib «HaclStar» where
 
 lean_lib «TLS13» where
   roots := #[
+    `TLS13.AesGcm,
     `TLS13.KeySchedule,
     `TLS13.KeySchedule.Refinement,
     `TLS13.KeySchedule.Spec,
@@ -130,6 +134,11 @@ Each test is its own executable, as in `Test/BUILD.bazel`. They read
 `Test/Fixtures/...` relative to the working directory, so run them from the
 package root: `lake test` builds and runs all of them. -/
 
+lean_exe «aes-gcm-test» where root := `Test.AesGcmTest
+lean_exe «sha384-kat-test» where root := `Test.Sha384Kat
+lean_exe «exporter-test» where root := `Test.ExporterTest
+lean_exe «tls-client-hrr-test» where root := `Test.TlsClientHrrTest
+lean_exe «tls-server-suite-test» where root := `Test.TlsServerSuiteTest
 lean_exe «hacl-kat-test» where root := `Test.HaclKat
 lean_exe «tls-handshake-test» where root := `Test.TlsHandshakeTest
 lean_exe «tls-record-test» where root := `Test.TlsRecordTest
@@ -146,7 +155,17 @@ lean_exe «x509-signature-test» where root := `Test.X509SignatureTest
 Not part of `lake test`. -/
 lean_exe «tls-external-server» where root := `Test.TlsExternalServer
 
+/-- `tls13-s7probe HOST PORT [--sha256]`: an S7CommPlus TLS session to a Siemens
+S7-1200/1500 PLC over ISO-on-TCP, through this package's client. Not part of
+`lake test`. -/
+lean_exe «tls13-s7probe» where root := `Tools.S7Probe
+
+/-- A one-shot TLS client for manual checks against an external server, such as
+`openssl s_server`. Not part of `lake test`. -/
+lean_exe «tls-external-client» where root := `Test.TlsExternalClient
+
 def testExes : Array String := #[
+  "aes-gcm-test", "sha384-kat-test", "exporter-test", "tls-client-hrr-test", "tls-server-suite-test",
   "hacl-kat-test", "tls-handshake-test", "tls-record-test",
   "tls-server-interop-test", "workload-identity-test", "x509-certificate-test",
   "x509-chain-test", "x509-channel-binding-test", "x509-der-test",

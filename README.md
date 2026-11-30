@@ -9,9 +9,8 @@
 > TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
 > ChaCha20-Poly1305):
 >
-> - `TLS_AES_128_GCM_SHA256` (and possibly `TLS_AES_256_GCM_SHA384`);
-> - the RFC 8446 exporter;
-> - client-side HelloRetryRequest processing.
+> - `TLS_AES_256_GCM_SHA384`: AES-256-GCM and the HKDF/HMAC-SHA384 bindings exist and are
+>   tested; the key schedule and engines are still SHA-256-only, so the suite is not offered yet.
 >
 > The status badges below still point at the archived original.
 
@@ -39,6 +38,9 @@ machine-checked, and it matters which is which:
 - The imported **HACL\* C primitives** carry externally machine-verified
   correctness and constant-time proofs. This repository does not re-prove
   them; it binds them across an explicit FFI boundary and trusts them.
+  The one exception is AES-128-GCM (`TLS13.AesGcm`, for the client's
+  `TLS_AES_128_GCM_SHA256`): it is pure Lean, tested against published and
+  OpenSSL vectors but neither proved correct nor constant-time.
 - The **Lean protocol code** carries kernel-checked laws about the
   implementation itself — the record framer (byte conservation,
   fragmentation independence, sequence/nonce injectivity, seal/open
@@ -164,10 +166,15 @@ laws then prove the implementation computes it. Read the fine print:
   the opaque primitive computes the right bytes; a vector cannot say the tree
   has the right shape. **If a theorem and a known-answer test ever disagree, the
   test wins and the specification is what is wrong.**
+- The client's exporter master secret is refined too:
+  `Tls.Client.completeServerHandshake_exporterMasterSecret` says it is `exp master`
+  of the Main Secret over ClientHello…server Finished. The §7.5 `TLS-Exporter`
+  step on top of it (`TLS13.KeySchedule.exporter`, under a caller-chosen label)
+  is checked against OpenSSL's `SSL_export_keying_material`, not proved.
 - Not covered: the PSK/early-data branches (`ext binder`, `res binder`,
-  `c e traffic`, `e exp master`) and the exporter/resumption outputs
-  (`exp master`, `res master`) are in the specification but this implementation
-  does not compute them, so there is nothing to refine — see
+  `c e traffic`, `e exp master`), the resumption output (`res master`), and the
+  server's exporter are in the specification but this implementation does not
+  compute them, so there is nothing to refine — see
   [Protocol scope](#protocol-scope).
 
 What is **not** claimed: no security proof of the handshake or state machines,
@@ -207,7 +214,7 @@ Four Bazel packages:
   `Chain.checkIssuer_verifies` carry retention to the trust boundary: the
   bytes handed to certificate signature verification are exactly the
   TBSCertificate slice parsed out of the presented DER.
-- **`Tls/`** — the sans-I/O protocol core: ChaCha20-Poly1305 record layer
+- **`Tls/`** — the sans-I/O protocol core: ChaCha20-Poly1305 and AES-128-GCM record layer
   with KeyUpdate, handshake codecs for both roles (including
   HelloRetryRequest, ALPN, SNI), and the client (`Tls.Client`) and server
   (`Tls.Server`) state machines. `Tls.Record.Laws` proves kernel-checked
@@ -355,9 +362,19 @@ Four Bazel packages:
 
 Implemented and negotiated:
 
-- **Cipher suite**: `TLS_CHACHA20_POLY1305_SHA256` — deliberately the single
-  suite whose every primitive is portable scalar C in HACL\* (no per-CPU
-  assembly), so the build is identical on x86-64 and arm64.
+- **Cipher suites**: the server picks the first suite in
+  `Server.Config.cipherSuites` that the client offers. The default is
+  `TLS_CHACHA20_POLY1305_SHA256`, then `TLS_AES_128_GCM_SHA256`. ChaCha20 comes
+  first because it is the one suite whose every primitive is portable scalar C
+  in HACL\* (no per-CPU assembly), so the build is identical on x86-64 and
+  arm64. The suite chosen for the first ClientHello is kept across a
+  HelloRetryRequest. The client offers `TLS_AES_128_GCM_SHA256` first and then
+  `TLS_CHACHA20_POLY1305_SHA256`, because Siemens S7-1200/1500 PLCs refuse
+  ChaCha20-Poly1305. HACL\* has AES-GCM only as x86-64/POWER assembly, so
+  AES-128-GCM is the pure-Lean `TLS13.AesGcm`: tested against FIPS 197, Go's
+  GCM cases, OpenSSL and the RFC 8448 records, but **not verified and not
+  constant-time** (table S-box, branching GHASH). Prefer ChaCha20-Poly1305
+  where the peer allows it.
 - **Key exchange**: X25519 preferred; P-256 available when configured.
 - **Server authentication**: Ed25519 (the server signs CertificateVerify
   with a raw Ed25519 key). Clients accept CertificateVerify signatures with
@@ -373,7 +390,21 @@ Implemented and negotiated:
 - **Extensions**: server_name, supported_groups, signature_algorithms, ALPN,
   supported_versions, key_share; the server performs HelloRetryRequest with
   the synthetic `message_hash` transcript and strict second-ClientHello
-  checks.
+  checks. The client processes one HelloRetryRequest
+  (`Tls.Client.acceptHelloRetryRequest`). It must name a cipher suite the client
+  offered, and a group the client advertised but sent no share for. It may
+  carry only supported_versions, key_share and cookie, and its cookie is echoed.
+  The client then sends a second ClientHello with that one share and switches to
+  the `message_hash(ClientHello1) ‖ HelloRetryRequest ‖ ClientHello2`
+  transcript. The ServerHello that follows must keep the retry's suite and
+  group. A server can ask for a group only when the first flight left it out
+  (`Config.p256KeyShare := false` or `x25519KeyShare := false`). A cookie-only
+  HelloRetryRequest (no key_share) is also accepted, as
+  `openssl s_server -stateless` sends whatever the shares. The second
+  ClientHello is then the first one plus the cookie, and the offered groups
+  stay as they were. A HelloRetryRequest that changes nothing (no key_share, no
+  cookie) is refused. `acceptHelloRetryRequest_frame` proves the retry installs
+  no keys.
 - **Post-handshake core**: both roles receive KeyUpdate, advance the read
   epoch, and, while the local write side remains open, answer
   `update_requested` under the old write epoch before advancing it. Responses
@@ -394,11 +425,12 @@ Implemented and negotiated:
 Unsupported: PSK and session resumption
 (NewSessionTicket is silently ignored without semantically parsing its body;
 the server never issues tickets),
-0-RTT, the exporter and resumption secrets, post-handshake client authentication,
-AES-GCM suites, client-side HelloRetryRequest processing, and post-quantum
+0-RTT, the resumption secret and a server-side exporter, post-handshake client authentication,
+`TLS_AES_256_GCM_SHA384` (its primitives exist, but the key schedule and the
+engines are SHA-256-only), and post-quantum
 hybrid groups (a hybrid key share in a
 ClientHello is tolerated and skipped, not negotiated). The server's
-*negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 +
+*negotiated* surface stays deliberately narrow (ChaCha20-Poly1305 or AES-128-GCM +
 X25519/P-256 + Ed25519 — algorithms implemented by the clients in the interop
 gate), but its *acceptance* follows RFC 9846's select-from-overlap rule:
 unknown cipher suites, groups, signature schemes, GREASE values, and
@@ -505,7 +537,9 @@ TLS13 / Tls / Test                    pure Lean
 An assurance-minded reader should count, beyond the Lean protocol code
 itself: the two C shims; the fifteen pinned HACL\* translation units (the
 agile HMAC core links the full hash family, so MD5/SHA-1/Blake2/SHA-3
-objects are present though unused); the Lean compiler and runtime, including
+objects are present though unused); the pure-Lean AES-128-GCM
+(`TLS13.AesGcm`), which carries no proof and is not constant-time; the Lean
+compiler and runtime, including
 the `Nat` big-integer backend used by the pure-Lean RSA verifier (public
 operands only — it is deliberately exact-and-clear rather than
 constant-time); and the Bazel/Nix toolchain pins. Secret-bearing state has
@@ -563,14 +597,19 @@ reaching a principal theorem fails the audit.
 
 ## Tests
 
-`bazel test //...` runs ten hermetic, offline suites plus the three assurance
+`bazel test //...` runs sixteen hermetic, offline suites plus the three assurance
 audits above:
 
 | Target | Coverage |
 | --- | --- |
 | `hacl_kat_test` | Coverage for every binding, using published vectors where available: SHA-2 (FIPS 180), HMAC (RFC 4231), HKDF (RFC 5869), X25519 (RFC 7748), P-256 ECDH (RFC 5903), ChaCha20-Poly1305 (RFC 8439) + tamper detection, Ed25519 (RFC 8032), ECDSA roundtrip, and broad RFC 8448 key-schedule checkpoints plus a hand-encoded `HkdfLabel`; it also exercises HKDF's expansion ceiling and rejects malformed X25519/AEAD dimensions at the FFI boundary |
 | `tls_handshake_test` | Wire codecs against a GREASE-laden, fragmented, reordered ClientHello; record reassembly across TCP boundaries; missing-extension and duplicate-extension alerts; the full HelloRetryRequest flow |
-| `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it |
+| `tls_record_test` | RFC 9846's exact `TLSInnerPlaintext` boundary for both seal and open, plus rejection one byte above it, under both AEADs |
+| `aes_gcm_test` | AES-128-GCM and AES-256-GCM: the FIPS 197 C.1 and C.3 blocks, the AES-128 and AES-256 cases of Go's `crypto/cipher` GCM tests with every tag-bit flip rejected, OpenSSL-generated vectors from 0 to 16385 bytes, and the two RFC 8448 §3 records (§7.3 key and IV, `open`, and `seal` reproducing the record byte for byte) |
+| `sha384_kat_test` | HMAC-SHA384 against RFC 4231 and HKDF-SHA384 extract/expand against OpenSSL, up to the 255 × 48-byte maximum and refusal above it |
+| `exporter_test` | RFC 8446 §7.5 `TLS-Exporter` with no context against five `SSL_export_keying_material` outputs from OpenSSL (lengths 1–100), and refusal before the handshake completes |
+| `tls_client_hrr_test` | Client HelloRetryRequest: the second ClientHello carries exactly the requested P-256 share and passes the server's strict retry checks; the `message_hash` transcript; cookie echo; refusal of a second HRR, an already-shared or unoffered group, an unoffered suite, a changed session id, an unoffered extension and a malformed cookie; and a following ServerHello that changes group or suite |
+| `tls_server_suite_test` | Server cipher-suite selection, client ↔ server: the default preference negotiates ChaCha20-Poly1305; AES-only and AES-first select AES-128-GCM, with application data both ways; the suite chosen at the first ClientHello carries across a HelloRetryRequest; and no common suite is refused |
 | `tls_server_interop_test` | Authenticated handshake between this repo's client and server engines (no sockets): negotiation, sender-side leaf policy, three-record server flight, application data both ways, 50-certificate fragmentation, KeyUpdate ordering/limits/errors (including crossing requests after local close), unsupported-ticket handling, alert classification, and directional closure behavior |
 | `x509_der_test`, `x509_certificate_test`, `x509_chain_test`, `x509_signature_test`, `x509_hostname_test`, `x509_channel_binding_test` | DER/PEM strictness corpus; OpenSSL-generated RSA/P-256/Ed25519 fixtures; chain validation success and eleven exercised failure classes (including leaf `digitalSignature` KeyUsage); RSA/ECDSA/PSS signature vectors and boundary rejections; hostname and channel-binding rules |
 
@@ -627,19 +666,38 @@ them into every executable as the `haclstar` `extern_lib`:
 
 ```sh
 lake build        # the Tls library and everything it imports
-lake test         # builds and runs the eleven test executables
+lake test         # builds and runs the sixteen test executables
 ```
 
 `lake test` runs the same suites as `bazel test //...` except the assurance
 audits (`lean_assurance_test` is a `rules_lean` rule) and the manual external
 interop gate. Lake has been run on x86-64 Linux.
 
-The checked-in `lean-toolchain` selects `nightly-2026-04-25`, whose upstream
-commit (`24bef91f9a20a45f074729e869461d374687de1c`) matches the Nix Lean
-toolchain registered by Bazel. A Lake dependency is compiled with the
-consumer's toolchain, so a consumer must currently use this one. The
-`lean4-nightly` selector spelling is intentional because Lean4IJ maps it
-directly to Elan's on-disk nightly directory.
+The checked-in `lean-toolchain` selects the stable release `v4.36.0`. A Lake
+dependency is compiled with the consumer's toolchain, so a consumer should use
+that release. Bazel still registers the Nix Lean toolchain pinned upstream,
+`nightly-2026-04-25` (commit `24bef91f9a20a45f074729e869461d374687de1c`); the
+sources build on both. Two things keep them compatible:
+
+- `lakefile.lean` sets `backward.do.legacy`. Many proofs walk the term that
+  `do` notation elaborates to, and `v4.36.0` switched to a new `do`
+  elaborator by default; the pinned nightly still uses the legacy one.
+- The proofs keep the `if_pos` / `if_neg` / `if_false` names, which `v4.36.0`
+  deprecates (with warnings) and the pinned nightly has no replacement for.
+
+### Siemens S7 probe
+
+`lake build tls13-s7probe` builds a small tool that opens an S7CommPlus TLS
+session to a Siemens S7-1200/1500 PLC with this client, over Lean sockets:
+
+```sh
+.lake/build/bin/tls13-s7probe 192.0.2.10 102 --sha256
+```
+
+- **ISO-on-TCP setup:** it sends a COTP Connection Request to `SIMATIC-ROOT-HMI`, then the S7CommPlus InitSSL request.
+- **TLS:** TLS 1.3 runs inside COTP Data units. The PLC certificate is self-signed, so the probe skips chain and hostname validation, though CertificateVerify is still checked. It prints the certificate's SHA-256 so you can compare it by hand.
+- **Check and report:** it sends an S7CommPlus CreateObject, then prints the start of the reply, the negotiated suite and group, whether a HelloRetryRequest happened, and 32 bytes of the `EXPERIMENTAL-probe` exporter.
+- **`--hrr-empty` / `--hrr-p256only`:** the first ClientHello still lists X25519 and P-256 in supported_groups, but its key_share is empty (`Config.x25519KeyShare := false`, `p256KeyShare := false`) or holds only P-256 (`x25519KeyShare := false`). The empty form forces a HelloRetryRequest. The P-256-only form lets the PLC accept P-256 or retry to X25519. Either way it exercises the client's retry path against a real device, and the probe prints `HRR yes, selected <group>, cookie <yes|no>`.
 
 ## Coverage summary
 
@@ -657,7 +715,7 @@ transitions, and key-schedule refinement through
 The proof boundary excludes a server `feed`-level key-schedule statement and a
 single client whole-handshake law joining
 `acceptServerHello_keySchedule` with `feed_keySchedule`. The §7.1 branches
-without executable support (PSK binders, early data, exporter and resumption
-secrets) have a specification but no refinement. No security argument is
+without executable support (PSK binders, early data, the resumption secret)
+have a specification but no refinement. No security argument is
 claimed for confidentiality, authentication, or the handshake as a
 cryptographic protocol.

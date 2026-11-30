@@ -15,4 +15,9 @@ HACL's `uint32_t` length API returns the empty `ByteArray` misuse sentinel. -/
 @[extern "tls13_hacl_hmac_sha256"]
 opaque hmacSha256 (key data : ByteArray) : ByteArray
 
+/-- HMAC-SHA384 of `data` under `key` (48-byte tag), for the Finished MAC of
+`TLS_AES_256_GCM_SHA384`; the same misuse sentinel as `hmacSha256`. -/
+@[extern "tls13_hacl_hmac_sha384"]
+opaque hmacSha384 (key data : ByteArray) : ByteArray
+
 end HaclStar

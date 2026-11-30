@@ -1,6 +1,7 @@
 module
 
 import HaclStar.Aead
+import TLS13.AesGcm
 import TLS13.KeySchedule
 
 public section
@@ -9,7 +10,9 @@ namespace Tls
 namespace Record
 
 /-!
-The TLS 1.3 record layer for `TLS_CHACHA20_POLY1305_SHA256`.
+The TLS 1.3 record layer for `TLS_CHACHA20_POLY1305_SHA256` and
+`TLS_AES_128_GCM_SHA256`. Both use SHA-256, a 12-byte IV and a 16-byte tag;
+they differ in the AEAD and its key length, which `TrafficKeys.aead` selects.
 
 This module is sans-I/O. `Decoder.feed` incrementally frames bytes received
 from a transport, while `seal` and `open` protect one record and return the
@@ -60,7 +63,32 @@ checked by `open` because its header is AEAD additional data. -/
 /-- RFC 8446 §5.2: maximum `TLSCiphertext.encrypted_record` length. -/
 @[expose] def maxCiphertextLength : Nat := (1 <<< 14) + 256
 
-@[expose] def aeadKeyLength : Nat := 32
+/-- The record-protection AEAD of a cipher suite. -/
+inductive Aead where
+  /-- `TLS_CHACHA20_POLY1305_SHA256`, via HACL*. -/
+  | chacha20Poly1305
+  /-- `TLS_AES_128_GCM_SHA256`, via the pure-Lean `TLS13.AesGcm`. -/
+  | aes128Gcm
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace Aead
+
+/-- RFC 8446 §7.3 `key_length`. -/
+@[expose] def keyLength : Aead → Nat
+  | .chacha20Poly1305 => 32
+  | .aes128Gcm => 16
+
+/-- AEAD-Encrypt, returning `ciphertext ‖ tag`. -/
+def encrypt : Aead → (key nonce aad plaintext : ByteArray) → ByteArray
+  | .chacha20Poly1305 => HaclStar.ChaCha20Poly1305.encrypt
+  | .aes128Gcm => TLS13.AesGcm.encrypt
+
+/-- AEAD-Decrypt of `ciphertext ‖ tag`; `none` when authentication fails. -/
+def decrypt : Aead → (key nonce aad ctAndTag : ByteArray) → Option ByteArray
+  | .chacha20Poly1305 => HaclStar.ChaCha20Poly1305.decrypt
+  | .aes128Gcm => TLS13.AesGcm.decrypt
+
+end Aead
 
 @[expose] def aeadIvLength : Nat := 12
 
@@ -103,9 +131,9 @@ def toString : Error → String
   | .invalidTrafficSecretLength length =>
     s!"TLS traffic secret is {length} bytes (expected {TLS13.KeySchedule.hashLen})"
   | .invalidKeyLength length =>
-    s!"TLS ChaCha20-Poly1305 key is {length} bytes (expected {aeadKeyLength})"
+    s!"TLS record key is {length} bytes, not the cipher suite's key length"
   | .invalidIvLength length =>
-    s!"TLS ChaCha20-Poly1305 IV is {length} bytes (expected {aeadIvLength})"
+    s!"TLS record IV is {length} bytes (expected {aeadIvLength})"
   | .sequenceExhausted => "TLS record sequence number exhausted"
   | .authenticationFailed => "TLS record authentication failed"
   | .missingInnerContentType => "TLS inner plaintext has no content type"
@@ -140,6 +168,8 @@ structure TrafficKeys where
   key : ByteArray
   iv : ByteArray
   seq : UInt64 := 0
+  /-- The cipher suite's AEAD. A KeyUpdate keeps it. -/
+  aead : Aead := .chacha20Poly1305
   deriving BEq, Inhabited
 
 /-- Append a big-endian 16-bit value. -/
@@ -276,29 +306,29 @@ private def validateSecret (secret : ByteArray) : Except Error Unit := do
     throw (.invalidTrafficSecretLength secret.size)
 
 private def validateKeyAndIv (keys : TrafficKeys) : Except Error Unit := do
-  unless keys.key.size == aeadKeyLength do
+  unless keys.key.size == keys.aead.keyLength do
     throw (.invalidKeyLength keys.key.size)
   unless keys.iv.size == aeadIvLength do
     throw (.invalidIvLength keys.iv.size)
 
 /-- Check the derived key and IV widths and assemble the initial traffic
 state, with the sequence number at zero. -/
-private def mkTrafficKeys (secret key iv : ByteArray) :
+private def mkTrafficKeys (aead : Aead) (secret key iv : ByteArray) :
     Except Error TrafficKeys :=
-  if key.size == aeadKeyLength then
+  if key.size == aead.keyLength then
     if iv.size == aeadIvLength then
-      .ok { secret, key, iv, seq := 0 }
+      .ok { secret, key, iv, seq := 0, aead }
     else
       .error (.invalidIvLength iv.size)
   else
     .error (.invalidKeyLength key.size)
 
-/-- Derive the ChaCha20-Poly1305 key and static IV from a SHA-256 traffic
-secret (RFC 8446 §7.3). -/
-def deriveTrafficKeys (secret : ByteArray) : Except Error TrafficKeys := do
+/-- Derive the `aead` key and static IV from a SHA-256 traffic secret
+(RFC 8446 §7.3). -/
+def deriveTrafficKeys (aead : Aead) (secret : ByteArray) : Except Error TrafficKeys := do
   validateSecret secret
-  mkTrafficKeys secret
-    (TLS13.KeySchedule.expandLabel secret "key" ByteArray.empty aeadKeyLength)
+  mkTrafficKeys aead secret
+    (TLS13.KeySchedule.expandLabel secret "key" ByteArray.empty aead.keyLength)
     (TLS13.KeySchedule.expandLabel secret "iv" ByteArray.empty aeadIvLength)
 
 /-- RFC 8446 §7.2 application traffic-secret update. The context here is the
@@ -314,7 +344,7 @@ def updateTrafficSecret (secret : ByteArray) : Except Error ByteArray := do
 /-- Advance to the next traffic secret, derive a fresh key/IV, and reset the
 record sequence number. -/
 def TrafficKeys.update (keys : TrafficKeys) : Except Error TrafficKeys := do
-  deriveTrafficKeys (← updateTrafficSecret keys.secret)
+  deriveTrafficKeys keys.aead (← updateTrafficSecret keys.secret)
 
 /-- The record sequence number left-zero-padded to the IV width, big endian
 (RFC 8446 §5.3). -/
@@ -368,7 +398,7 @@ open∘seal identity parametrically over the opaque HACL* binding. (Not
 def sealedCiphertext (keys : TrafficKeys) (contentType : ContentType)
     (fragment : ByteArray) (paddingLength : Nat) (nonce : ByteArray) :
     ByteArray :=
-  HaclStar.ChaCha20Poly1305.encrypt keys.key nonce
+  keys.aead.encrypt keys.key nonce
     (encodeHeader .applicationData legacyRecordVersion
       (fragment.size + 1 + paddingLength + aeadTagLength))
     (innerPlaintext contentType fragment paddingLength)
@@ -448,7 +478,7 @@ def «open» (keys : TrafficKeys) (record : RawRecord) :
         match keys.nonce with
         | .error e => .error e
         | .ok nonce =>
-          match HaclStar.ChaCha20Poly1305.decrypt keys.key nonce record.header
+          match keys.aead.decrypt keys.key nonce record.header
               record.fragment with
           | none => .error .authenticationFailed
           | some inner =>

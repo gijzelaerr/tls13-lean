@@ -25,5 +25,15 @@ distinguish misuse must validate the requested length first. -/
 @[extern "tls13_hacl_hkdf_expand_sha256"]
 opaque expandSha256 (prk info : ByteArray) (len : UInt32) : ByteArray
 
+/-- HKDF-Extract with SHA-384 (48-byte pseudorandom key), for
+`TLS_AES_256_GCM_SHA384`; the same misuse sentinel as `extractSha256`. -/
+@[extern "tls13_hacl_hkdf_extract_sha384"]
+opaque extractSha384 (salt ikm : ByteArray) : ByteArray
+
+/-- HKDF-Expand with SHA-384. A length above 255·48 = 12240, or an input too
+large for HACL's `uint32_t` length API, returns the empty `ByteArray`. -/
+@[extern "tls13_hacl_hkdf_expand_sha384"]
+opaque expandSha384 (prk info : ByteArray) (len : UInt32) : ByteArray
+
 end Hkdf
 end HaclStar

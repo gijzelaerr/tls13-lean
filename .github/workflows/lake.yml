@@ -28,6 +28,67 @@ jobs:
             | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build
-        run: lake build
+        run: |
+          lake build
+          lake build tls13-s7probe tls-external-server
       - name: Test
         run: lake test
+      # The Lean server negotiates only ChaCha20-Poly1305, so the client's
+      # AES-128-GCM path is exercised against OpenSSL, with an ECDSA P-256
+      # certificate as the Siemens PLCs present. The server also prints its
+      # SSL_export_keying_material output for the label the client exports,
+      # and sends one line from stdin as its reply.
+      - name: Client against openssl s_server
+        run: |
+          lake build tls-external-client
+          dir=$(mktemp -d)
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes \
+            -subj /CN=localhost -days 1 -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+          for suite in TLS_AES_128_GCM_SHA256:aes128Gcm TLS_CHACHA20_POLY1305_SHA256:chacha20Poly1305; do
+            # server groups and flags | client flags | expected HelloRetryRequest.
+            # With --p256-retry the client shares only X25519, so a P-256-only
+            # server must retry; -stateless makes OpenSSL's retry carry a cookie.
+            for case in "X25519||false" "P-256||false" "P-256|--p256-retry|true" \
+                "P-256 -stateless|--p256-retry|true" "X25519|--empty-key-share|true" \
+                "X25519 -stateless|--empty-key-share|true" "X25519|--p256-only|true" \
+                "P-256|--p256-only|false" "X25519 -stateless||true"; do
+              IFS='|' read -r server_opts client_opts hrr <<< "$case"
+              # shellcheck disable=SC2086 # server_opts holds the group and flags
+              (sleep 3; echo "pong from openssl"; sleep 5) | openssl s_server -accept 18443 -tls1_3 \
+                -ciphersuites "${suite%%:*}" -groups $server_opts -cert "$dir/cert.pem" -key "$dir/key.pem" \
+                -keymatexport EXPORTER-tls13-lean-test -keymatexportlen 32 > "$dir/server.log" 2>&1 &
+              server=$!
+              sleep 1
+              # shellcheck disable=SC2086
+              out=$(timeout 30 .lake/build/bin/tls-external-client 18443 $client_opts)
+              sleep 1
+              kill "$server" 2>/dev/null || true; wait "$server" || true
+              echo "${suite%%:*} $server_opts $client_opts: $out"
+              grep -q "aead=Tls.Record.Aead.${suite##*:} hrr=$hrr" <<< "$out"
+              grep -q "REPLY pong from openssl" <<< "$out"
+              grep -q "hello from tls13-lean" "$dir/server.log"
+              # RFC 8446 exporter against the server's SSL_export_keying_material.
+              expected=$(sed -n 's/.*Keying material: *//p' "$dir/server.log" | tr 'A-F' 'a-f')
+              echo "server exporter: $expected"
+              test "${#expected}" -eq 64
+              grep -qx "EXPORTER $expected" <<< "$out"
+            done
+          done
+      # The Lean server against openssl s_client, one suite at a time.
+      - name: Server against openssl s_client
+        run: |
+          lake build tls-external-server
+          dir=$(mktemp -d)
+          for suite in TLS_AES_128_GCM_SHA256:4865 TLS_CHACHA20_POLY1305_SHA256:4867; do
+            .lake/build/bin/tls-external-server 18444 > "$dir/lean-server.log" 2>&1 &
+            server=$!
+            for _ in $(seq 50); do grep -q READY "$dir/lean-server.log" && break; sleep 0.2; done
+            out=$(printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' | timeout 30 openssl s_client \
+              -connect 127.0.0.1:18444 -tls1_3 -ciphersuites "${suite%%:*}" -servername localhost \
+              -ign_eof 2>&1)
+            wait "$server"
+            echo "${suite%%:*}: $(grep NEGOTIATED "$dir/lean-server.log")"
+            grep -q "Cipher is ${suite%%:*}" <<< "$out"
+            grep -q "^OK" <<< "$out"
+            grep -q "NEGOTIATED suite=(some ${suite##*:})" "$dir/lean-server.log"
+          done

@@ -13,10 +13,11 @@ open Tls
 private def repeated (n : Nat) (byte : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate n byte)
 
-private def keys : Record.TrafficKeys := {
+private def keysFor (aead : Record.Aead) : Record.TrafficKeys := {
   secret := repeated TLS13.KeySchedule.hashLen 0x00
-  key := repeated Record.aeadKeyLength 0x11
+  key := repeated aead.keyLength 0x11
   iv := repeated Record.aeadIvLength 0x22
+  aead
 }
 
 private def check (label : String) (condition : Bool) : IO Unit := do
@@ -39,7 +40,8 @@ private def expectInnerPlaintextTooLong (label : String) (expected : Nat)
 
 /-- Build an authenticated record without using `seal`, so `open` is tested
 independently of `seal`'s matching length guard. -/
-private def authenticatedRecord (contentType : Record.ContentType)
+private def authenticatedRecord (keys : Record.TrafficKeys)
+    (contentType : Record.ContentType)
     (fragment : ByteArray) (paddingLength : Nat) :
     Except Record.Error Record.RawRecord := do
   let nonce ← keys.nonce
@@ -49,9 +51,9 @@ private def authenticatedRecord (contentType : Record.ContentType)
     fragment := Record.sealedCiphertext keys contentType fragment paddingLength nonce
   }
 
-def main : IO Unit := do
-  check "TLSInnerPlaintext maximum is not 2^14 + 1"
-    (Record.maxInnerPlaintextLength == (1 <<< 14) + 1)
+/-- The boundary checks under one cipher suite's AEAD. -/
+private def checkBoundaries (aead : Record.Aead) : IO Unit := do
+  let keys := keysFor aead
 
   let fullFragment := repeated Record.maxPlaintextLength 0x5a
   let rejectedInnerLength := Record.maxInnerPlaintextLength + 1
@@ -70,7 +72,7 @@ def main : IO Unit := do
   -- recovered padding count are exercised at the boundary too.
   let paddedFragment := repeated (Record.maxPlaintextLength - 1) 0x6b
   let acceptedRecord ← unwrap "construct maximum authenticated record"
-    (authenticatedRecord .applicationData paddedFragment 1)
+    (authenticatedRecord keys .applicationData paddedFragment 1)
   let (openedNext, plaintext) ← unwrap "open at TLSInnerPlaintext maximum"
     (Record.open keys acceptedRecord)
   check "open at maximum did not advance exactly once" (openedNext.seq == 1)
@@ -80,6 +82,12 @@ def main : IO Unit := do
   check "open at maximum changed the padding" (plaintext.paddingLength == 1)
 
   let oversizedRecord ← unwrap "construct oversized authenticated record"
-    (authenticatedRecord .applicationData fullFragment 1)
+    (authenticatedRecord keys .applicationData fullFragment 1)
   expectInnerPlaintextTooLong "open above TLSInnerPlaintext maximum"
     rejectedInnerLength (Record.open keys oversizedRecord)
+
+def main : IO Unit := do
+  check "TLSInnerPlaintext maximum is not 2^14 + 1"
+    (Record.maxInnerPlaintextLength == (1 <<< 14) + 1)
+  for aead in [Record.Aead.chacha20Poly1305, .aes128Gcm] do
+    checkBoundaries aead
