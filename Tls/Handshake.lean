@@ -1080,13 +1080,15 @@ structure Finished where
 def parseFinished (msg : Message) : Except String Finished := do
   unless msg.msgType == finishedType do
     throw s!"expected Finished ({finishedType}), got {msg.msgType}"
-  unless msg.body.size == 32 do
-    throw s!"TLS_CHACHA20_POLY1305_SHA256 Finished must contain 32 bytes, got {msg.body.size}"
+  -- `Hash.length` of a SHA-256 or SHA-384 suite; the engines compare it
+  -- against the verify_data they computed with their own suite hash.
+  unless msg.body.size == 32 || msg.body.size == 48 do
+    throw s!"Finished must contain 32 or 48 bytes, got {msg.body.size}"
   pure { verifyData := msg.body, encoded := msg.encoded }
 
 def encodeFinished (verifyData : ByteArray) : Except String Message := do
-  unless verifyData.size == 32 do
-    throw s!"TLS_CHACHA20_POLY1305_SHA256 Finished must contain 32 bytes, got {verifyData.size}"
+  unless verifyData.size == 32 || verifyData.size == 48 do
+    throw s!"Finished must contain 32 or 48 bytes, got {verifyData.size}"
   frame finishedType verifyData
 
 structure NewSessionTicket where

@@ -384,13 +384,14 @@ def constantTimeEq (left right : ByteArray) : Bool :=
         different := different ||| (left.get! i ^^^ right.get! i)
       return different == 0
 
-def finishedVerifyData (trafficSecret transcriptHash : ByteArray) : ByteArray :=
-  let finishedKey := TLS13.KeySchedule.expandLabel trafficSecret "finished"
-    ByteArray.empty TLS13.KeySchedule.hashLen
-  HaclStar.hmacSha256 finishedKey transcriptHash
+def finishedVerifyData (hash : TLS13.KeySchedule.Hash) (trafficSecret transcriptHash : ByteArray) :
+    ByteArray :=
+  let finishedKey := TLS13.KeySchedule.expandLabel hash trafficSecret "finished"
+    ByteArray.empty hash.length
+  hash.hmac finishedKey transcriptHash
 
-private def emptyTranscriptHash : ByteArray :=
-  HaclStar.sha256 ByteArray.empty
+private def emptyTranscriptHash (hash : TLS13.KeySchedule.Hash) : ByteArray :=
+  hash.digest ByteArray.empty
 
 private def checkIdentity (config : Config) : Except Error Unit := do
   if let some identity := config.identity then
@@ -510,15 +511,16 @@ def acceptServerHello (state : State) (message : Handshake.Message) :
     throw (.internalState
       s!"ECDHE returned a {sharedSecret.size}-byte shared secret")
 
-  let earlySecret := TLS13.KeySchedule.earlySecret
+  let earlySecret := TLS13.KeySchedule.earlySecret aead.hash
   let handshakeSecret :=
-    TLS13.KeySchedule.handshakeSecret earlySecret sharedSecret emptyTranscriptHash
+    TLS13.KeySchedule.handshakeSecret aead.hash earlySecret sharedSecret
+      (emptyTranscriptHash aead.hash)
   let transcript := state.transcript ++ message.encoded
-  let transcriptHash := HaclStar.sha256 transcript
+  let transcriptHash := aead.hash.digest transcript
   let clientTrafficSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" transcriptHash
+    TLS13.KeySchedule.deriveSecret aead.hash handshakeSecret "c hs traffic" transcriptHash
   let serverTrafficSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" transcriptHash
+    TLS13.KeySchedule.deriveSecret aead.hash handshakeSecret "s hs traffic" transcriptHash
   let writeKeys ← liftRecord (Record.deriveTrafficKeys aead clientTrafficSecret)
   let readKeys ← liftRecord (Record.deriveTrafficKeys aead serverTrafficSecret)
   pure {
@@ -579,6 +581,11 @@ private def checkHelloRetryRequest (state : State) (hrr : Handshake.RetryRequest
       throw (.handshakeCodec "malformed HelloRetryRequest cookie")
     pure (some ext.data)
 
+/-- The suite hash of a cipher suite this client offers (SHA-256 otherwise;
+`checkHelloRetryRequest` has already refused a suite it did not offer). -/
+private def retryHash (suite : UInt16) : TLS13.KeySchedule.Hash :=
+  ((aeadOfCipherSuite? suite).map Record.Aead.hash).getD .sha256
+
 /-- The client's public key share for `group`. -/
 private def publicShare (state : State) : Handshake.NamedGroup → Except Error ByteArray
   | .x25519 => pure (HaclStar.X25519.base state.x25519Private)
@@ -613,8 +620,10 @@ def acceptHelloRetryRequest (state : State) (message : Handshake.Message) :
     | throw (.internalState "no ClientHello to retry")
   let share ← retryShare state hrr.selectedGroup
   let retry ← liftHandshake (Handshake.encodeRetryClientHello helloConfig share cookie)
+  -- message_hash uses the hash of the suite the HelloRetryRequest selected.
   let messageHash ← liftHandshake
-    (Handshake.frame Handshake.messageHashType (HaclStar.sha256 state.transcript))
+    (Handshake.frame Handshake.messageHashType
+      ((retryHash hrr.cipherSuite).digest state.transcript))
   let wireBytes ← liftRecord (Record.encodePlaintext .handshake retry.encoded)
   pure ({ state with
     transcript := messageHash.encoded ++ message.encoded ++ retry.encoded
@@ -656,7 +665,7 @@ private def clientAuthentication (state : State) (transcript : ByteArray) :
   | none => pure certificate.encoded
   | some identity =>
     let content ← liftHandshake (TLS13.X509.Signature.clientCertificateVerifyContent
-      (HaclStar.sha256 (transcript ++ certificate.encoded)))
+      (state.aead.hash.digest (transcript ++ certificate.encoded)))
     let signature := HaclStar.Signature.ed25519Sign identity.signingKey content
     let verify ← liftHandshake (Handshake.encodeCertificateVerify Handshake.ed25519 signature)
     pure (certificate.encoded ++ verify.encoded)
@@ -690,20 +699,22 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
     Except Error (State × ByteArray) := do
   let finished ← liftHandshake (Handshake.parseFinished message)
   let serverTrafficSecret ← requireServerHandshakeTrafficSecret state
-  let expected := finishedVerifyData serverTrafficSecret (HaclStar.sha256 state.transcript)
+  let expected := finishedVerifyData state.aead.hash serverTrafficSecret
+    (state.aead.hash.digest state.transcript)
   unless constantTimeEq expected finished.verifyData do
     throw .finishedMismatch
 
   let transcriptThroughServerFinished := state.transcript ++ message.encoded
-  let transcriptHash := HaclStar.sha256 transcriptThroughServerFinished
+  let transcriptHash := state.aead.hash.digest transcriptThroughServerFinished
   let handshakeSecret ← requireHandshakeSecret state
-  let masterSecret := TLS13.KeySchedule.masterSecret handshakeSecret emptyTranscriptHash
+  let masterSecret := TLS13.KeySchedule.masterSecret state.aead.hash handshakeSecret
+    (emptyTranscriptHash state.aead.hash)
   let clientApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" transcriptHash
+    TLS13.KeySchedule.deriveSecret state.aead.hash masterSecret "c ap traffic" transcriptHash
   let serverApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" transcriptHash
+    TLS13.KeySchedule.deriveSecret state.aead.hash masterSecret "s ap traffic" transcriptHash
   let exporterMasterSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "exp master" transcriptHash
+    TLS13.KeySchedule.deriveSecret state.aead.hash masterSecret "exp master" transcriptHash
   let clientApplicationKeys ←
     liftRecord (Record.deriveTrafficKeys state.aead clientApplicationSecret)
   let serverApplicationKeys ←
@@ -712,8 +723,8 @@ def completeServerHandshake (state : State) (message : Handshake.Message) :
   let clientHandshakeSecret ← requireClientHandshakeTrafficSecret state
   verifyServerIdentity state
   let authentication ← clientAuthentication state transcriptThroughServerFinished
-  let clientVerifyData := finishedVerifyData clientHandshakeSecret
-    (HaclStar.sha256 (transcriptThroughServerFinished ++ authentication))
+  let clientVerifyData := finishedVerifyData state.aead.hash clientHandshakeSecret
+    (state.aead.hash.digest (transcriptThroughServerFinished ++ authentication))
   let clientFinished ← liftHandshake (Handshake.encodeFinished clientVerifyData)
   let handshakeWriteKeys ← requireWriteKeys state
   let (_, finishedWireBytes) ← sealClientFlight handshakeWriteKeys
@@ -772,13 +783,13 @@ def exportKeyingMaterial (state : State) (label : String) (length : Nat)
     | throw (.internalState "established connection has no exporter master secret")
   unless label.toUTF8.size ≤ 249 do
     throw (.invalidExporterRequest s!"label is {label.toUTF8.size} bytes (maximum 249)")
-  unless length ≤ 255 * TLS13.KeySchedule.hashLen do
+  unless length ≤ 255 * state.aead.hash.length do
     throw (.invalidExporterRequest
-      s!"length {length} exceeds HKDF-SHA256's {255 * TLS13.KeySchedule.hashLen} bytes")
+      s!"length {length} exceeds HKDF's {255 * state.aead.hash.length} bytes")
   unless context.size < 2 ^ 32 do
     throw (.invalidExporterRequest "context is too long to hash")
-  pure (TLS13.KeySchedule.exporter exporterMasterSecret label
-    emptyTranscriptHash (HaclStar.sha256 context) length)
+  pure (TLS13.KeySchedule.exporter state.aead.hash exporterMasterSecret label
+    (emptyTranscriptHash state.aead.hash) (state.aead.hash.digest context) length)
 
 /-- Seal a fatal, level-2 TLS alert under the current write traffic keys.
 Callers must discard the connection after sending the returned bytes. -/
@@ -979,7 +990,7 @@ def processHandshakeBuffer (state : State) :
         unless TLS13.X509.Signature.certificateVerifySchemeCompatible
             scheme publicKey do
           throw (.certificateVerifySchemeMismatch certificateVerify.algorithm)
-        let transcriptHash := HaclStar.sha256 state'.transcript
+        let transcriptHash := state'.aead.hash.digest state'.transcript
         unless TLS13.X509.Signature.verifyServerCertificateVerify
             scheme publicKey transcriptHash certificateVerify.signature do
           throw .certificateVerifyFailed

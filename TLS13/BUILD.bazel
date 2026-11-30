@@ -12,6 +12,7 @@ lean_library(
     srcs = [
         "AesGcm.lean",
         "KeySchedule.lean",
+        "KeySchedule/Hash.lean",
         "KeySchedule/Refinement.lean",
         "KeySchedule/Spec.lean",
         "X509.lean",

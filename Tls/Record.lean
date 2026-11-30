@@ -3,6 +3,7 @@ module
 import HaclStar.Aead
 import TLS13.AesGcm
 import TLS13.KeySchedule
+public import TLS13.KeySchedule.Hash
 
 public section
 
@@ -73,6 +74,12 @@ inductive Aead where
 
 namespace Aead
 
+/-- The hash of the AEAD's cipher suite, which sizes and derives its traffic
+secrets. -/
+@[expose] def hash : Aead → TLS13.KeySchedule.Hash
+  | .chacha20Poly1305 => .sha256
+  | .aes128Gcm => .sha256
+
 /-- RFC 8446 §7.3 `key_length`. -/
 @[expose] def keyLength : Aead → Nat
   | .chacha20Poly1305 => 32
@@ -129,7 +136,7 @@ def toString : Error → String
   | .innerPlaintextTooLong length =>
     s!"TLS inner plaintext is {length} bytes (maximum {maxInnerPlaintextLength})"
   | .invalidTrafficSecretLength length =>
-    s!"TLS traffic secret is {length} bytes (expected {TLS13.KeySchedule.hashLen})"
+    s!"TLS traffic secret is {length} bytes, not the cipher suite's hash length"
   | .invalidKeyLength length =>
     s!"TLS record key is {length} bytes, not the cipher suite's key length"
   | .invalidIvLength length =>
@@ -301,8 +308,9 @@ def Decoder.feed (decoder : Decoder) (chunk : ByteArray) :
   let (buffered, records) ← decodeBuffered (decoder.buffered ++ chunk) #[]
   pure ({ buffered }, records)
 
-private def validateSecret (secret : ByteArray) : Except Error Unit := do
-  unless secret.size == TLS13.KeySchedule.hashLen do
+private def validateSecret (hash : TLS13.KeySchedule.Hash) (secret : ByteArray) :
+    Except Error Unit := do
+  unless secret.size == hash.length do
     throw (.invalidTrafficSecretLength secret.size)
 
 private def validateKeyAndIv (keys : TrafficKeys) : Except Error Unit := do
@@ -323,28 +331,29 @@ private def mkTrafficKeys (aead : Aead) (secret key iv : ByteArray) :
   else
     .error (.invalidKeyLength key.size)
 
-/-- Derive the `aead` key and static IV from a SHA-256 traffic secret
-(RFC 8446 §7.3). -/
+/-- Derive the `aead` key and static IV from a traffic secret of its suite
+hash (RFC 8446 §7.3). -/
 def deriveTrafficKeys (aead : Aead) (secret : ByteArray) : Except Error TrafficKeys := do
-  validateSecret secret
+  validateSecret aead.hash secret
   mkTrafficKeys aead secret
-    (TLS13.KeySchedule.expandLabel secret "key" ByteArray.empty aead.keyLength)
-    (TLS13.KeySchedule.expandLabel secret "iv" ByteArray.empty aeadIvLength)
+    (TLS13.KeySchedule.expandLabel aead.hash secret "key" ByteArray.empty aead.keyLength)
+    (TLS13.KeySchedule.expandLabel aead.hash secret "iv" ByteArray.empty aeadIvLength)
 
 /-- RFC 8446 §7.2 application traffic-secret update. The context here is the
 empty byte string, not the hash of an empty transcript. -/
-def updateTrafficSecret (secret : ByteArray) : Except Error ByteArray := do
-  validateSecret secret
-  let next := TLS13.KeySchedule.expandLabel secret "traffic upd" ByteArray.empty
-    TLS13.KeySchedule.hashLen
-  unless next.size == TLS13.KeySchedule.hashLen do
+def updateTrafficSecret (hash : TLS13.KeySchedule.Hash) (secret : ByteArray) :
+    Except Error ByteArray := do
+  validateSecret hash secret
+  let next := TLS13.KeySchedule.expandLabel hash secret "traffic upd" ByteArray.empty
+    hash.length
+  unless next.size == hash.length do
     throw (.invalidTrafficSecretLength next.size)
   pure next
 
 /-- Advance to the next traffic secret, derive a fresh key/IV, and reset the
 record sequence number. -/
 def TrafficKeys.update (keys : TrafficKeys) : Except Error TrafficKeys := do
-  deriveTrafficKeys keys.aead (← updateTrafficSecret keys.secret)
+  deriveTrafficKeys keys.aead (← updateTrafficSecret keys.aead.hash keys.secret)
 
 /-- The record sequence number left-zero-padded to the IV width, big endian
 (RFC 8446 §5.3). -/
