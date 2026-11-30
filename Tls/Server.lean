@@ -66,10 +66,11 @@ structure Config where
   clientAuth : Option ClientAuthPolicy := none
   /-- TLS 1.3 cipher suites in server preference order. The first one the
   client also offers is selected. Supported: `TLS_CHACHA20_POLY1305_SHA256`
-  (HACL*) and `TLS_AES_128_GCM_SHA256` (the unverified, not constant-time
-  pure-Lean `TLS13.AesGcm`). -/
+  (HACL*), and `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384` (the
+  unverified, not constant-time pure-Lean `TLS13.AesGcm`). -/
   cipherSuites : Array UInt16 :=
-    #[Handshake.tlsChaCha20Poly1305Sha256, Handshake.tlsAes128GcmSha256]
+    #[Handshake.tlsChaCha20Poly1305Sha256, Handshake.tlsAes128GcmSha256,
+      Handshake.tlsAes256GcmSha384]
   deriving Inhabited
 
 inductive Phase where
@@ -370,11 +371,14 @@ def start (config : Config) : State :=
 
 /-- The cipher suites this server implements. -/
 def supportedCipherSuites : Array UInt16 :=
-  #[Handshake.tlsChaCha20Poly1305Sha256, Handshake.tlsAes128GcmSha256]
+  #[Handshake.tlsChaCha20Poly1305Sha256, Handshake.tlsAes128GcmSha256,
+    Handshake.tlsAes256GcmSha384]
 
 /-- The record AEAD of a selected suite (`cipherSuiteSelected`). -/
 def aeadOfSuite (suite : Option UInt16) : Record.Aead :=
-  if suite == some Handshake.tlsAes128GcmSha256 then .aes128Gcm else .chacha20Poly1305
+  if suite == some Handshake.tlsAes128GcmSha256 then .aes128Gcm
+  else if suite == some Handshake.tlsAes256GcmSha384 then .aes256Gcm
+  else .chacha20Poly1305
 
 /-- The hash of the selected suite. -/
 def suiteHash (state : State) : TLS13.KeySchedule.Hash :=

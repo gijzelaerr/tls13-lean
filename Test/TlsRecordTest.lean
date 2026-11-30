@@ -14,7 +14,7 @@ private def repeated (n : Nat) (byte : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate n byte)
 
 private def keysFor (aead : Record.Aead) : Record.TrafficKeys := {
-  secret := repeated TLS13.KeySchedule.hashLen 0x00
+  secret := repeated aead.hash.length 0x00
   key := repeated aead.keyLength 0x11
   iv := repeated Record.aeadIvLength 0x22
   aead
@@ -89,5 +89,5 @@ private def checkBoundaries (aead : Record.Aead) : IO Unit := do
 def main : IO Unit := do
   check "TLSInnerPlaintext maximum is not 2^14 + 1"
     (Record.maxInnerPlaintextLength == (1 <<< 14) + 1)
-  for aead in [Record.Aead.chacha20Poly1305, .aes128Gcm] do
+  for aead in [Record.Aead.chacha20Poly1305, .aes128Gcm, .aes256Gcm] do
     checkBoundaries aead

@@ -24,18 +24,18 @@ private def check (label : String) (condition : Bool) : IO Unit := do
 private def fill (count : Nat) (octet : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate count octet)
 
-private def opensslVectors : IO Nat := do
-  let text ← IO.FS.readFile "Test/Fixtures/Exporter/openssl-exporter.txt"
+private def opensslVectors (file : String) (hash : TLS13.KeySchedule.Hash) : IO Nat := do
+  let text ← IO.FS.readFile s!"Test/Fixtures/Exporter/{file}"
   let rows := (text.splitOn "\n").filter fun line =>
     let line := line.trimAscii.copy
     !line.isEmpty && !line.startsWith "#"
   for line in rows, i in [0:rows.length] do
     let fields := (line.trimAscii.copy.splitOn " ").filter (· ≠ "")
     let [secret, label, length, expected] := fields
-      | throw (IO.userError s!"openssl-exporter.txt row {i}: expected 4 fields")
+      | throw (IO.userError s!"{file} row {i}: expected 4 fields")
     let some length := length.toNat? | throw (IO.userError s!"row {i}: length")
-    let got := TLS13.KeySchedule.exporter .sha256 (Hex.decode! secret) label
-      (sha256 ByteArray.empty) (sha256 ByteArray.empty) length
+    let got := TLS13.KeySchedule.exporter hash (Hex.decode! secret) label
+      (hash.digest ByteArray.empty) (hash.digest ByteArray.empty) length
     check s!"exporter {i} ({label}, {length}): got {Hex.encode got}, want {expected}"
       (Hex.encode got == expected)
   return rows.length
@@ -52,6 +52,7 @@ private def notConnected : IO Unit := do
         | _ => false)
 
 def main : IO Unit := do
-  let n ← opensslVectors
+  let n ← opensslVectors "openssl-exporter.txt" .sha256
+  let n384 ← opensslVectors "openssl-exporter-sha384.txt" .sha384
   notConnected
-  IO.println s!"exporter: {n} OpenSSL vectors passed"
+  IO.println s!"exporter: {n} SHA-256 and {n384} SHA-384 OpenSSL vectors passed"

@@ -34,6 +34,7 @@ def messageHashType : UInt8 := 254
 def legacyTls12Version : UInt16 := 0x0303
 def tls13Version : UInt16 := 0x0304
 def tlsAes128GcmSha256 : UInt16 := 0x1301
+def tlsAes256GcmSha384 : UInt16 := 0x1302
 def tlsChaCha20Poly1305Sha256 : UInt16 := 0x1303
 def x25519Group : UInt16 := 0x001d
 def secp256r1Group : UInt16 := 0x0017
@@ -459,6 +460,8 @@ structure ClientHelloConfig where
   /-- Advertise P-256 in supported_groups even without a P-256 share, so that a
   server that wants P-256 answers with a HelloRetryRequest. -/
   p256Advertised : Bool := false
+  /-- TLS 1.3 cipher suites to offer, in client preference order. -/
+  cipherSuites : Array UInt16 := #[tlsAes128GcmSha256, tlsChaCha20Poly1305Sha256]
   /-- Send the X25519 share in key_share (X25519 is always in supported_groups).
   With this false and no `p256PublicKey`, key_share is empty, which forces any
   server into a HelloRetryRequest. -/
@@ -567,8 +570,7 @@ def encodeClientHello (cfg : ClientHelloConfig) : Except String Message := do
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random
   body := body ++ (← encodeVector8 cfg.legacySessionId)
-  body := body ++ (← encodeVector16 (appendUInt16
-    (appendUInt16 ByteArray.empty tlsAes128GcmSha256) tlsChaCha20Poly1305Sha256))
+  body := body ++ (← encodeVector16 (cfg.cipherSuites.foldl appendUInt16 ByteArray.empty))
   body := body ++ (← encodeVector8 (ByteArray.empty.push 0))
   body := body ++ (← encodeVector16 extensions)
   frame clientHelloType body
@@ -630,8 +632,7 @@ def encodeRetryClientHello (cfg : ClientHelloConfig)
   let mut body := appendUInt16 ByteArray.empty legacyTls12Version
   body := body ++ cfg.random
   body := body ++ (← encodeVector8 cfg.legacySessionId)
-  body := body ++ (← encodeVector16 (appendUInt16
-    (appendUInt16 ByteArray.empty tlsAes128GcmSha256) tlsChaCha20Poly1305Sha256))
+  body := body ++ (← encodeVector16 (cfg.cipherSuites.foldl appendUInt16 ByteArray.empty))
   body := body ++ (← encodeVector8 (ByteArray.empty.push 0))
   body := body ++ (← encodeVector16 extensions)
   frame clientHelloType body
