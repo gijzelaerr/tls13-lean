@@ -1,0 +1,33 @@
+name: lake
+
+# Lake build and tests on a GitHub-hosted runner. The Bazel workflows
+# (ci.yml, assurance.yml) need the original project's self-hosted NixOS
+# runners.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lake-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lake:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: lake build
+      - name: Test
+        run: lake test

@@ -9,7 +9,6 @@
 > TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
 > ChaCha20-Poly1305):
 >
-> - a Lake build that compiles the HACL\* shim, so the package works as an ordinary Lake dependency;
 > - `TLS_AES_128_GCM_SHA256` (and possibly `TLS_AES_256_GCM_SHA384`);
 > - the RFC 8446 exporter;
 > - client-side HelloRetryRequest processing.
@@ -616,13 +615,31 @@ cd tls13-lean
 bazel test //...
 ```
 
-`lakefile.lean` is an IDE/LSP project model only; Bazel is the authoritative
-build because it compiles and links the HACL\* C shim. The checked-in
-`lean-toolchain` selects `nightly-2026-04-25`, whose upstream commit
-(`24bef91f9a20a45f074729e869461d374687de1c`) matches the Nix Lean toolchain
-registered by Bazel. Install that Elan toolchain before opening the project in
-an editor. The `lean4-nightly` selector spelling is intentional because
-Lean4IJ maps it directly to Elan's on-disk nightly directory.
+### Lake
+
+Lake builds the same code without Bazel or Nix, so the package also works as
+an ordinary Lake dependency (`require «tls13-lean» from git ...`). It needs
+Elan, a C compiler on `PATH` as `cc`, `curl`, `tar`, and `sha256sum` (or
+`shasum`). `lakefile.lean` downloads the hacl-star archive pinned in
+`MODULE.bazel`, refuses it unless its SHA-256 matches, compiles the portable C
+units listed in `third_party/hacl/hacl.BUILD` and the two shims, and links
+them into every executable as the `haclstar` `extern_lib`:
+
+```sh
+lake build        # the Tls library and everything it imports
+lake test         # builds and runs the eleven test executables
+```
+
+`lake test` runs the same suites as `bazel test //...` except the assurance
+audits (`lean_assurance_test` is a `rules_lean` rule) and the manual external
+interop gate. Lake has been run on x86-64 Linux.
+
+The checked-in `lean-toolchain` selects `nightly-2026-04-25`, whose upstream
+commit (`24bef91f9a20a45f074729e869461d374687de1c`) matches the Nix Lean
+toolchain registered by Bazel. A Lake dependency is compiled with the
+consumer's toolchain, so a consumer must currently use this one. The
+`lean4-nightly` selector spelling is intentional because Lean4IJ maps it
+directly to Elan's on-disk nightly directory.
 
 ## Coverage summary
 
