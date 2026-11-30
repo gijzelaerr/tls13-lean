@@ -52,10 +52,14 @@ structure Config where
   p256KeyShare : Bool := true
   /-- TLS 1.3 cipher suites to offer, in preference order: any of
   `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` and
-  `TLS_AES_256_GCM_SHA384`. The default leaves out AES-256, which a server
-  preferring it (as Siemens PLCs do) would otherwise select. -/
+  `TLS_AES_256_GCM_SHA384`. The default offers all three: AES-256-GCM, then
+  AES-128-GCM (the suite RFC 8446 §9.1 makes mandatory), then
+  ChaCha20-Poly1305, which Siemens PLCs refuse. AES-256-GCM first is also
+  OpenSSL's default order, and it is the offer Siemens S7-1500 PLCs were seen
+  to accept, with the SHA-384 key schedule. -/
   cipherSuites : Array UInt16 :=
-    #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
+    #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256,
+      Handshake.tlsChaCha20Poly1305Sha256]
   /-- Whether the first ClientHello carries the X25519 share. X25519 stays in
   supported_groups either way. With this and `p256KeyShare` both false, the
   first key_share is empty, so the server must send a HelloRetryRequest naming

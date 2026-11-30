@@ -13,7 +13,9 @@ openssl s_server -accept 8443 -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 \
 lake exe tls-external-client 8443
 ```
 
-With `--aes256` the client also offers `TLS_AES_256_GCM_SHA384`, first.
+The client makes its default offer (AES-256-GCM, AES-128-GCM, then
+ChaCha20-Poly1305). `--aes256` is accepted and changes nothing (it used to add
+AES-256); with `--no-aes256` the client leaves AES-256 out.
 With `--p256-only` the first key_share holds only P-256 (X25519 advertised).
 With `--empty-key-share` the first key_share is empty (X25519 and P-256 stay in
 supported_groups), so every server must retry to the group it prefers.
@@ -94,17 +96,17 @@ def main (args : List String) : IO Unit := do
   let some port := (args.headD "").toNat?
     | throw (IO.userError "usage: tls-external-client PORT")
   let config : Client.Config := {
-      clientRandom := fill 32 0x51
-      x25519Private := fill 32 0x52
-      p256Private := some (fill 32 0x53)
-      p256KeyShare := !(args.contains "--p256-retry" || args.contains "--empty-key-share")
-      x25519KeyShare := !(args.contains "--empty-key-share" || args.contains "--p256-only")
-      cipherSuites :=
-        if args.contains "--aes256" then
-          #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256,
-            Handshake.tlsChaCha20Poly1305Sha256]
-        else #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
-      serverName := some "localhost" }
+    clientRandom := fill 32 0x51
+    x25519Private := fill 32 0x52
+    p256Private := some (fill 32 0x53)
+    p256KeyShare := !(args.contains "--p256-retry" || args.contains "--empty-key-share")
+    x25519KeyShare := !(args.contains "--empty-key-share" || args.contains "--p256-only")
+    serverName := some "localhost" }
+  let config :=
+    if args.contains "--no-aes256" then
+      { config with
+        cipherSuites := config.cipherSuites.filter (· != Handshake.tlsAes256GcmSha384) }
+    else config
   let config ← if args.contains "--mtls" then withFixtureIdentity config else pure config
   let output ← match Client.start config with
     | .ok output => pure output

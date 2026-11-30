@@ -6,7 +6,7 @@ import HaclStar.Sha256
 import Tls.Client
 
 /-!
-`tls13-s7probe HOST PORT [--sha256] [--hrr-empty | --hrr-p256only] [--aes256]`: open an S7CommPlus TLS session to a
+`tls13-s7probe HOST PORT [--sha256] [--hrr-empty | --hrr-p256only] [--aes256 | --no-aes256]`: open an S7CommPlus TLS session to a
 Siemens S7-1200/1500 PLC with this package's TLS 1.3 client, entirely over
 Lean sockets (no OpenSSL), and report what was negotiated.
 
@@ -14,8 +14,12 @@ Lean sockets (no OpenSSL), and report what was negotiated.
    `SIMATIC-ROOT-HMI`, expecting a Connection Confirm.
 2. The S7CommPlus InitSSL request in a COTP Data unit, expecting one Data reply.
 3. A TLS 1.3 handshake whose records travel inside COTP Data units, at most
-   `maxTlsPerDt` TLS bytes per unit. The client offers `TLS_AES_128_GCM_SHA256`
-   then `TLS_CHACHA20_POLY1305_SHA256`, and X25519 and P-256 key shares. The
+   `maxTlsPerDt` TLS bytes per unit. The client makes its default offer,
+   `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`, then
+   `TLS_CHACHA20_POLY1305_SHA256`, and X25519 and P-256 key shares.
+   `--aes256` is accepted and changes nothing (it used to add AES-256);
+   `--no-aes256` leaves AES-256 out, to exercise `TLS_AES_128_GCM_SHA256` and
+   the SHA-256 key schedule. The
    certificate chain is **not** validated (PLC certificates are self-signed);
    the server's CertificateVerify signature still is, and the SHA-256 of the leaf
    certificate is printed for comparison.
@@ -214,7 +218,14 @@ def FirstFlight.describe : FirstFlight → String
   | .empty => ", empty key_share to force a HelloRetryRequest"
   | .p256Only => ", P-256 share only, X25519 advertised"
 
-def probe (host : String) (port : Nat) (flight : FirstFlight) (aes256 : Bool) : IO Unit := do
+/-- The client's default cipher suites, or with `noAes256` the default without
+`TLS_AES_256_GCM_SHA384`. -/
+def offerSuites (noAes256 : Bool) (config : Client.Config) : Client.Config :=
+  if noAes256 then
+    { config with cipherSuites := config.cipherSuites.filter (· != Handshake.tlsAes256GcmSha384) }
+  else config
+
+def probe (host : String) (port : Nat) (flight : FirstFlight) (noAes256 : Bool) : IO Unit := do
     let address ← resolve host port.toUInt16
     let socket ← TCP.Socket.Client.mk
     (socket.connect address).block
@@ -235,16 +246,12 @@ def probe (host : String) (port : Nat) (flight : FirstFlight) (aes256 : Bool) : 
     unless payload.size ≥ 5 && payload.get! 0 == 0x72 && payload.get! 4 == 0x32 do
       fail "InitSSL reply is not an S7CommPlus response (72 01 <len> 32)"
 
-    let output ← match Client.start {
+    let output ← match Client.start (offerSuites noAes256 {
         clientRandom := ← random 32
         x25519Private := ← random 32
         p256Private := some (← randomP256Scalar)
         x25519KeyShare := flight == .both
-        p256KeyShare := flight != .empty
-        cipherSuites := if aes256 then
-            #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256,
-              Handshake.tlsChaCha20Poly1305Sha256]
-          else #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256] } with
+        p256KeyShare := flight != .empty }) with
       | .ok output => pure output
       | .error error => fail s!"TLS client start: {error}"
     sendTls t output.wireBytes
@@ -284,19 +291,22 @@ def probe (host : String) (port : Nat) (flight : FirstFlight) (aes256 : Bool) : 
 
 def main (args : List String) : IO UInt32 := do
   -- The fingerprint is always printed; `--sha256` is accepted for scripts that pass it.
-  let flags := ["--sha256", "--hrr", "--hrr-empty", "--hrr-p256only", "--aes256"]
+  let flags := ["--sha256", "--hrr", "--hrr-empty", "--hrr-p256only", "--aes256", "--no-aes256"]
   let flight : FirstFlight :=
     if args.contains "--hrr-p256only" then .p256Only
     else if args.contains "--hrr-empty" || args.contains "--hrr" then .empty
     else .both
   let positional := args.filter (!flags.contains ·)
   let [host, portText] := positional
-    | IO.eprintln "usage: tls13-s7probe HOST PORT [--sha256] [--hrr-empty | --hrr-p256only] [--aes256]"
+    | IO.eprintln "usage: tls13-s7probe HOST PORT [--sha256] [--hrr-empty | --hrr-p256only] [--aes256 | --no-aes256]"
       return 2
   let some port := portText.toNat?
     | IO.eprintln s!"invalid port {portText}"; return 2
+  if args.contains "--aes256" && args.contains "--no-aes256" then
+    IO.eprintln "--aes256 and --no-aes256 contradict each other"
+    return 2
   try
-    probe host port flight (args.contains "--aes256")
+    probe host port flight (args.contains "--no-aes256")
     return 0
   catch error =>
     IO.eprintln s!"tls13-s7probe: {error}"

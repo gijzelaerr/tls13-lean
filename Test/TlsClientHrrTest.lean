@@ -178,7 +178,7 @@ private def refusals : IO Unit := do
   expectError "retry to a group that already had a share"
     (Client.feed state (record (hrrMessage 0x001d))) isIllegal
   expectError "retry to a cipher suite the client did not offer"
-    (Client.feed state (record (hrrMessage 0x0017 (suite := 0x1302)))) isIllegal
+    (Client.feed state (record (hrrMessage 0x0017 (suite := 0x1304)))) isIllegal
   expectError "retry with a different session id"
     (Client.feed state (record (hrrMessage 0x0017 (sid := fill 32 0x00)))) isIllegal
   expectError "retry with an extension the client did not offer"

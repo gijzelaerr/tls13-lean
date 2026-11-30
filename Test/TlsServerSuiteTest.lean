@@ -5,10 +5,15 @@ import Tls.Server
 /-!
 Server cipher-suite selection, driven client ↔ server with no sockets.
 
+- The client's default offer is AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305,
+  in that order.
 - The server's preference order (`Server.Config.cipherSuites`) decides: the
   default (ChaCha20-Poly1305 first) negotiates ChaCha20-Poly1305 with this
-  client, which offers AES-128-GCM first. AES-only or AES-first selects
-  `TLS_AES_128_GCM_SHA256`, and application data flows both ways under it.
+  client. AES-128-only or AES-128-first selects `TLS_AES_128_GCM_SHA256`, and
+  application data flows both ways under it. A server preferring AES-256-GCM
+  selects `TLS_AES_256_GCM_SHA384` from the default offer, with and without a
+  HelloRetryRequest; without AES-256 in the offer it falls back to
+  AES-128-GCM.
 - After a HelloRetryRequest the suite chosen for the first ClientHello is the
   one in the ServerHello (the client shares no X25519 in its first flight, so
   this server, which prefers X25519, must retry).
@@ -104,6 +109,9 @@ def main : IO Unit := do
     certificateChain := #[certificateDer]
     signingKey }
 
+  check "default client offer is not AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305"
+    (clientConfig.cipherSuites == #[Handshake.tlsAes256GcmSha384,
+      Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256])
   let (client, server) ← handshake "default preference" clientConfig serverConfig
   check "default server preference did not select ChaCha20-Poly1305"
     (server.cipherSuiteSelected == some Handshake.tlsChaCha20Poly1305Sha256 &&
@@ -155,16 +163,42 @@ def main : IO Unit := do
     (server.cipherSuiteSelected == some Handshake.tlsAes256GcmSha384 && client.aead == .aes256Gcm)
   exchange "AES-256 retry" client server
 
+  -- The default offer against a server that prefers AES-256-GCM, with and
+  -- without a HelloRetryRequest.
+  let plcServer := { serverConfig with
+    cipherSuites := #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256] }
+  let (client, server) ← handshake "default offer, AES-256 server" clientConfig plcServer
+  check "default offer, AES-256 server: did not select TLS_AES_256_GCM_SHA384"
+    (server.cipherSuiteSelected == some Handshake.tlsAes256GcmSha384 &&
+      client.aead == .aes256Gcm && !client.helloRetried)
+  exchange "default offer, AES-256 server" client server
+  let (client, server) ← handshake "default offer, AES-256 server, retry"
+    { clientConfig with
+      p256Private := some (fill 32 0x53), x25519KeyShare := false, p256KeyShare := false }
+    plcServer
+  check "default offer, AES-256 server, retry: no HelloRetryRequest" client.helloRetried
+  check "default offer, AES-256 server, retry: did not select TLS_AES_256_GCM_SHA384"
+    (server.cipherSuiteSelected == some Handshake.tlsAes256GcmSha384 && client.aead == .aes256Gcm)
+  exchange "default offer, AES-256 server, retry" client server
+  -- Leaving AES-256 out falls back to AES-128-GCM against the same server.
+  let (client, server) ← handshake "no AES-256 offer"
+    { clientConfig with
+      cipherSuites := #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256] }
+    plcServer
+  check "no AES-256 offer: did not fall back to TLS_AES_128_GCM_SHA256"
+    (server.cipherSuiteSelected == some Handshake.tlsAes128GcmSha256 && client.aead == .aes128Gcm)
+
   -- An offer the client cannot run is refused before anything is sent.
   match Client.start { clientConfig with cipherSuites := #[0x1304] } with
   | .error (.invalidCipherSuites _) => pure ()
   | _ => throw (IO.userError "client offered an unsupported suite")
 
-  let start ← clientResult "no common suite" (Client.start clientConfig)
+  let start ← clientResult "no common suite" (Client.start { clientConfig with
+    cipherSuites := #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256] })
   match Server.feed (Server.start { serverConfig with cipherSuites := #[0x1302] })
       start.wireBytes with
   | .error .noSupportedCipherSuite => pure ()
   | .error error => throw (IO.userError s!"no common suite: wrong error {error}")
   | .ok _ => throw (IO.userError "no common suite: accepted")
 
-  IO.println "cipher-suite selection: preference, AES-128-GCM, AES-256-GCM-SHA384 (KeyUpdate, retry), refusals passed"
+  IO.println "cipher-suite selection: default offer, preference, AES-128-GCM, AES-256-GCM-SHA384 (KeyUpdate, retry), refusals passed"
