@@ -75,7 +75,14 @@ The implementation follows [RFC 8446 authentication messages](https://www.rfc-ed
 and [RFC 5280 extended key usage](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.12).
 
 Run `bazel test //Test:workload_identity_test` for mTLS, trust/purpose, fragmented
-input, pre-disclosure rejection and concurrent rotation checks. All keys under
+input, pre-disclosure rejection and concurrent rotation checks. It also runs mTLS
+under `TLS_AES_256_GCM_SHA384`, with and without a HelloRetryRequest: the client's
+Certificate, CertificateVerify and Finished must match ones computed directly
+with SHA-384 and HMAC-SHA384, and the server refuses a CertificateVerify or
+Finished computed with SHA-256. The `lake` workflow repeats this against OpenSSL
+in both roles: `openssl s_server -Verify 1` authenticates
+`tls-external-client --mtls`, and `openssl s_client -cert` authenticates to
+`tls-external-server`. All keys under
 `Test/Fixtures/Identity` are deliberately public test material, never production
 credentials. `regenerate.sh` creates replacements with OpenSSL; test time is
 derived from the fixture, not the machine clock.

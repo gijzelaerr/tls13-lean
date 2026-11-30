@@ -386,7 +386,8 @@ Implemented and negotiated:
 - **Workload identity / mTLS**: optional Ed25519 client certificates in the
   initial handshake, required or optional server-side authentication, bounded
   trust-path validation, explicit `clientAuth` / `serverAuth` extended-key-usage
-  checks, and immutable certificate/key rotation snapshots. Client credentials
+  checks, and immutable certificate/key rotation snapshots, under all three
+  cipher suites (SHA-256 and SHA-384 transcripts). Client credentials
   require server trust and hostname verification **before** their disclosure.
   See [workload identity](docs/workload-identity.md) for policy and lifecycle.
 - **Extensions**: server_name, supported_groups, signature_algorithms, ALPN,

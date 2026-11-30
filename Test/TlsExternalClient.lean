@@ -1,4 +1,5 @@
 import Std.Async.TCP
+import Std.Time
 import HaclStar.Hex
 import Tls.Client
 
@@ -18,6 +19,15 @@ With `--empty-key-share` the first key_share is empty (X25519 and P-256 stay in
 supported_groups), so every server must retry to the group it prefers.
 With `--p256-retry` the client advertises P-256 without a first-flight share,
 so a P-256-only server (`-groups P-256`) must answer with a HelloRetryRequest.
+With `--mtls` the client authenticates with the `Test/Fixtures/Identity`
+client certificate and Ed25519 key when the server sends a CertificateRequest,
+and first validates the server's chain against that directory's root for the
+host name `localhost`:
+
+```
+openssl s_server -accept 8443 -tls1_3 -cert Test/Fixtures/Identity/server.pem   -key Test/Fixtures/Identity/server-key.pem -CAfile Test/Fixtures/Identity/root.pem -Verify 1
+lake exe tls-external-client 8443 --mtls
+```
 
 It completes the handshake, prints the negotiated record AEAD and 32 bytes of
 the RFC 8446 exporter for the label `EXPORTER-tls13-lean-test` (compare with
@@ -52,10 +62,38 @@ private partial def pump (socket : TCP.Socket.Client) (state : Client.State)
     sendBytes socket output.wireBytes
     pump socket output.state (received ++ output.plaintext) done
 
+private def orThrow [ToString ε] (label : String) : Except ε α → IO α
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{label}: {error}")
+
+/-- The `Test/Fixtures/Identity` client credential, and server verification
+against that directory's root for `localhost` (required before a client
+certificate is disclosed). -/
+private def withFixtureIdentity (config : Client.Config) : IO Client.Config := do
+  let dir := "Test/Fixtures/Identity"
+  let firstCertificate (name : String) : IO ByteArray := do
+    let certificates ← orThrow name
+      (TLS13.X509.PEM.decodeCertificates (← IO.FS.readFile s!"{dir}/{name}.pem"))
+    let some der := certificates[0]? | throw (IO.userError s!"{name}: no certificate")
+    pure der
+  let clientDer ← firstCertificate "client"
+  let rootDer ← firstCertificate "root"
+  let root ← orThrow "root" (TLS13.X509.Certificate.decode rootDer)
+  -- An Ed25519 PKCS#8 key: the 32-byte seed follows a 16-byte prefix.
+  let keyDer ← IO.FS.readBinFile s!"{dir}/client-key.der"
+  unless keyDer.size == 48 do
+    throw (IO.userError "client-key.der is not an Ed25519 PKCS#8 key")
+  let now := (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.toInt
+  let identity ← orThrow "client identity"
+    (Identity.create #[clientDer, rootDer] (keyDer.extract 16 48) .clientAuth now true)
+  pure { config with
+    identity := some identity
+    peerAuth := some { trustStore := { anchors := #[root] }, now, hostname := "localhost" } }
+
 def main (args : List String) : IO Unit := do
   let some port := (args.headD "").toNat?
     | throw (IO.userError "usage: tls-external-client PORT")
-  let output ← match Client.start {
+  let config : Client.Config := {
       clientRandom := fill 32 0x51
       x25519Private := fill 32 0x52
       p256Private := some (fill 32 0x53)
@@ -66,7 +104,9 @@ def main (args : List String) : IO Unit := do
           #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256,
             Handshake.tlsChaCha20Poly1305Sha256]
         else #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
-      serverName := some "localhost" } with
+      serverName := some "localhost" }
+  let config ← if args.contains "--mtls" then withFixtureIdentity config else pure config
+  let output ← match Client.start config with
     | .ok output => pure output
     | .error error => throw (IO.userError s!"TLS client start: {error}")
   let socket ← TCP.Socket.Client.mk
