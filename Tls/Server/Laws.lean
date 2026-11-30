@@ -1715,7 +1715,7 @@ theorem sendHelloRetryRequest_messageHash {state next : State}
       Handshake.encodeHelloRetryRequest hello.legacySessionId group
           (state.cipherSuiteSelected.getD Handshake.tlsChaCha20Poly1305Sha256) = .ok retry ∧
         Handshake.frame Handshake.messageHashType
-            (HaclStar.sha256 message.encoded) = .ok messageHash ∧
+            ((suiteHash state).digest message.encoded) = .ok messageHash ∧
         next.transcript = messageHash.encoded ++ retry.encoded ∧
         next.retryHello? = some hello := by
   unfold sendHelloRetryRequest at h
@@ -1739,7 +1739,7 @@ theorem acceptKeyUpdate_epoch {state next : State}
     {message : Handshake.Message} {wire : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wire)) :
     ∃ keys keys', state.readKeys? = some keys ∧ next.readKeys? = some keys' ∧
-      Record.updateTrafficSecret keys.secret = .ok keys'.secret ∧
+      Record.updateTrafficSecret keys.aead.hash keys.secret = .ok keys'.secret ∧
       keys'.seq = 0 := by
   unfold acceptKeyUpdate at h
   obtain ⟨update, _, h⟩ := except_bind_ok_inv h
@@ -1947,15 +1947,15 @@ open TLS13.KeySchedule
 /-- **The Finished MAC is keyed by RFC 8446 §4.4.4's `finished_key`**:
 `HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)` — an *empty* context,
 not a transcript hash — and the transcript hash is the HMAC message. -/
-theorem finishedVerifyData_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem finishedVerifyData_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
     (trafficSecret transcriptHash : ByteArray) :
-    finishedVerifyData trafficSecret transcriptHash =
-      HaclStar.hmacSha256 (Spec.finishedKey H trafficSecret) transcriptHash := by
-  have he : expandLabel trafficSecret (Spec.Label.finished).text ByteArray.empty
-      hashLen = Spec.finishedKey H trafficSecret := by
-    rw [show (hashLen : Nat) = H.hashLen from hi.hashLen_eq.symm]
+    finishedVerifyData hash trafficSecret transcriptHash =
+      hash.hmac (Spec.finishedKey H trafficSecret) transcriptHash := by
+  have he : expandLabel hash trafficSecret (Spec.Label.finished).text ByteArray.empty
+      hash.length = Spec.finishedKey H trafficSecret := by
+    rw [show hash.length = H.hashLen from hi.hashLen_eq.symm]
     exact expandLabel_spec hi trafficSecret .finished ByteArray.empty H.hashLen
-  exact congrArg (fun k => HaclStar.hmacSha256 k transcriptHash) he
+  exact congrArg (fun k => hash.hmac k transcriptHash) he
 
 /-- **Answering a ClientHello installs the RFC 8446 §7.1 epochs.** There is an
 (EC)DHE shared secret of hash length and a server flight — ServerHello,
@@ -1979,7 +1979,7 @@ Note which transcript goes where: the `"derived"` steps feeding the Handshake
 and Master Secrets bind the **empty** message sequence, the handshake-traffic
 secrets bind ClientHello…ServerHello, and the application-traffic secrets bind
 the longer ClientHello…server Finished sequence. -/
-theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
+theorem completeClientHello_keySchedule {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
     (h : completeClientHello state hello group transcriptPrefix = .ok (next, wire)) :
@@ -1987,24 +1987,25 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
         serverFinished : Handshake.Message),
       ecdhe.size = hashLen ∧
       ∀ inp : Spec.Inputs,
-        inp.psk = zeros →
+        inp.psk = zeros (suiteHash state) →
         inp.ecdhe = ecdhe →
-        inp.hash .empty = HaclStar.sha256 ByteArray.empty →
+        inp.hash .empty = (suiteHash state).digest ByteArray.empty →
         inp.hash .serverHello =
-          HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded) →
+          (suiteHash state).digest (transcriptPrefix ++ serverHello.encoded) →
         inp.hash .serverFinished =
-          HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded ++
+          (suiteHash state).digest (transcriptPrefix ++ serverHello.encoded ++
             encryptedExtensions.encoded ++ requestBytes ++ certificate.encoded ++ certVerify.encoded ++
             serverFinished.encoded) →
         (∃ rk, next.readKeys? = some rk ∧
-          Record.TrafficKeys.DerivedFrom H rk (Spec.derived H inp .cHsTraffic)) ∧
+          Record.TrafficKeys.DerivedFrom H rk (Spec.derived (H (suiteHash state)) inp .cHsTraffic)) ∧
         (∃ wk, next.writeKeys? = some wk ∧
-          Record.TrafficKeys.DerivedFrom H wk (Spec.derived H inp .sApTraffic)) ∧
+          Record.TrafficKeys.DerivedFrom H wk (Spec.derived (H (suiteHash state)) inp .sApTraffic)) ∧
         (∃ ck, next.clientApplicationKeys? = some ck ∧
-          Record.TrafficKeys.DerivedFrom H ck (Spec.derived H inp .cApTraffic)) ∧
+          Record.TrafficKeys.DerivedFrom H ck (Spec.derived (H (suiteHash state)) inp .cApTraffic)) ∧
         next.expectedClientFinished? =
-          some (HaclStar.hmacSha256
-            (Spec.finishedKey H (Spec.derived H inp .cHsTraffic))
+          some ((suiteHash state).hmac
+            (Spec.finishedKey (H (suiteHash state))
+              (Spec.derived (H (suiteHash state)) inp .cHsTraffic))
             (inp.hash .serverFinished)) := by
   unfold completeClientHello at h
   simp only [pure_bind] at h
@@ -2028,41 +2029,46 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
   obtain ⟨flightKeys, sealedFlight⟩ := flightSealed
   obtain ⟨serverHelloWire, _, h⟩ := except_bind_ok_inv h
   have hderiv : ∀ inp : Spec.Inputs,
-      inp.psk = zeros → inp.ecdhe = sharedSecret →
-      inp.hash .empty = HaclStar.sha256 ByteArray.empty →
-      inp.hash .serverHello = HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded) →
+      inp.psk = zeros (suiteHash state) → inp.ecdhe = sharedSecret →
+      inp.hash .empty = (suiteHash state).digest ByteArray.empty →
+      inp.hash .serverHello = (suiteHash state).digest (transcriptPrefix ++ serverHello.encoded) →
       inp.hash .serverFinished =
-        HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded ++
+        (suiteHash state).digest (transcriptPrefix ++ serverHello.encoded ++
           encryptedExtensions.encoded ++ requestBytes ++ certificate.encoded ++ certVerify.encoded ++
           serverFinished.encoded) →
-      Record.TrafficKeys.DerivedFrom H clientReadKeys (Spec.derived H inp .cHsTraffic) ∧
+      Record.TrafficKeys.DerivedFrom H clientReadKeys
+        (Spec.derived (H (suiteHash state)) inp .cHsTraffic) ∧
       Record.TrafficKeys.DerivedFrom H serverApplicationKeys
-        (Spec.derived H inp .sApTraffic) ∧
+        (Spec.derived (H (suiteHash state)) inp .sApTraffic) ∧
       Record.TrafficKeys.DerivedFrom H clientApplicationKeys
-        (Spec.derived H inp .cApTraffic) ∧
-      finishedVerifyData
-          (deriveSecret (handshakeSecret earlySecret sharedSecret
-            (HaclStar.sha256 ByteArray.empty)) "c hs traffic"
-            (HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded)))
-          (HaclStar.sha256 (transcriptPrefix ++ serverHello.encoded ++
+        (Spec.derived (H (suiteHash state)) inp .cApTraffic) ∧
+      finishedVerifyData (suiteHash state)
+          (deriveSecret (suiteHash state) (handshakeSecret (suiteHash state)
+            (earlySecret (suiteHash state)) sharedSecret
+            ((suiteHash state).digest ByteArray.empty)) "c hs traffic"
+            ((suiteHash state).digest (transcriptPrefix ++ serverHello.encoded)))
+          ((suiteHash state).digest (transcriptPrefix ++ serverHello.encoded ++
             encryptedExtensions.encoded ++ requestBytes ++ certificate.encoded ++ certVerify.encoded ++
             serverFinished.encoded)) =
-        HaclStar.hmacSha256 (Spec.finishedKey H (Spec.derived H inp .cHsTraffic))
+        (suiteHash state).hmac (Spec.finishedKey (H (suiteHash state))
+          (Spec.derived (H (suiteHash state)) inp .cHsTraffic))
           (inp.hash .serverFinished) := by
     intro inp hpsk hecdhe hempty hsh hfin
-    have hhs := handshakeSecret_node_spec hi inp hpsk hecdhe hempty
-    have hchs := deriveSecret_node_spec hi inp .cHsTraffic hhs hsh
-    have hms := masterSecret_node_spec hi inp hhs hempty
-    have hsap := deriveSecret_node_spec hi inp .sApTraffic hms hfin
-    have hcap := deriveSecret_node_spec hi inp .cApTraffic hms hfin
+    have hi' := hi (suiteHash state)
+    have hhs := handshakeSecret_node_spec hi' inp hpsk hecdhe hempty
+    have hchs := deriveSecret_node_spec hi' inp .cHsTraffic hhs hsh
+    have hms := masterSecret_node_spec hi' inp hhs hempty
+    have hsap := deriveSecret_node_spec hi' inp .sApTraffic hms hfin
+    have hcap := deriveSecret_node_spec hi' inp .cApTraffic hms hfin
     refine ⟨?_, ?_, ?_, ?_⟩
     · rw [← hchs]; exact Record.deriveTrafficKeys_spec hi (liftRecord_ok hcrk)
     · rw [← hsap]; exact Record.deriveTrafficKeys_spec hi (liftRecord_ok hsak)
     · rw [← hcap]; exact Record.deriveTrafficKeys_spec hi (liftRecord_ok hcak)
-    · refine Eq.trans (finishedVerifyData_spec hi _ _) ?_
+    · refine Eq.trans (finishedVerifyData_spec hi' _ _) ?_
       rw [← hfin]
       exact congrArg
-        (fun s => HaclStar.hmacSha256 (Spec.finishedKey H s) (inp.hash .serverFinished))
+        (fun s => (suiteHash state).hmac (Spec.finishedKey (H (suiteHash state)) s)
+          (inp.hash .serverFinished))
         hchs
   refine ⟨sharedSecret, requestBytes, serverHello, encryptedExtensions, certificate, certVerify,
     serverFinished, eq_of_beq hsize, fun inp h1 h2 h3 h4 h5 => ?_⟩
@@ -2078,12 +2084,12 @@ theorem completeClientHello_keySchedule {H : Spec.Hkdf} (hi : Implements H)
 epoch's secret is `HKDF-Expand-Label(old, "traffic upd", "", Hash.length)` —
 empty context, not a transcript hash — and its key, IV and sequence number are
 that secret's §7.3 record-protection state. -/
-theorem acceptKeyUpdate_keySchedule {H : Spec.Hkdf} (hi : Implements H)
+theorem acceptKeyUpdate_keySchedule {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wire)) :
     ∃ keys keys', state.readKeys? = some keys ∧ next.readKeys? = some keys' ∧
       Record.TrafficKeys.DerivedFrom H keys'
-        (Spec.nextTrafficSecret H keys.secret) := by
+        (Spec.nextTrafficSecret (H keys.aead.hash) keys.secret) := by
   unfold acceptKeyUpdate at h
   obtain ⟨update, _, h⟩ := except_bind_ok_inv h
   obtain ⟨readKeys, hread, h⟩ := except_bind_ok_inv h
@@ -2128,11 +2134,11 @@ its write epoch exactly once, in `completeClientHello`, and what it *stores*
 there is already `server_application_traffic_secret_0`: the handshake flight is
 sealed inside that same transition, under a `"s hs traffic"` epoch that no
 reachable state ever carries. -/
-def State.WriteEpoch (H : Spec.Hkdf) (state : State) (o : Option Spec.Epoch) : Prop :=
+def State.WriteEpoch (H : Hash → Spec.Hkdf) (state : State) (o : Option Spec.Epoch) : Prop :=
   Record.EpochOf H o state.writeKeys? ∧
     ∀ e, o = some e → e.label = Spec.Label.sApTraffic
 
-theorem State.WriteEpoch.valid {H : Spec.Hkdf} {state : State}
+theorem State.WriteEpoch.valid {H : Hash → Spec.Hkdf} {state : State}
     {o : Option Spec.Epoch} (h : state.WriteEpoch H o) :
     ∀ e, o = some e → e.Valid := by
   intro e he
@@ -2144,12 +2150,12 @@ theorem State.WriteEpoch.valid {H : Spec.Hkdf} {state : State}
 /-- The write side of one engine step, refined by the key schedule: it maps the
 epoch the connection was in to the epoch it ends in, and the epochs it abandoned
 on the way join the run's epoch list in strictly increasing order. -/
-def SpecEffect (H : Spec.Hkdf) (before after : State) : Prop :=
+def SpecEffect (H : Hash → Spec.Hkdf) (before after : State) : Prop :=
   ∀ o, before.WriteEpoch H o →
     ∃ o', after.WriteEpoch H o' ∧
       Record.SpecExtends H o o' before.writeKeys? after.writeKeys?
 
-theorem SpecEffect.trans {H : Spec.Hkdf} {a b c : State}
+theorem SpecEffect.trans {H : Hash → Spec.Hkdf} {a b c : State}
     (h1 : SpecEffect H a b) (h2 : SpecEffect H b c) : SpecEffect H a c := by
   intro o ho
   obtain ⟨o', ho', hx⟩ := h1 o ho
@@ -2157,7 +2163,7 @@ theorem SpecEffect.trans {H : Spec.Hkdf} {a b c : State}
   exact ⟨o'', ho'', hx.trans hx'⟩
 
 /-- A step that protects records but installs no epoch. -/
-theorem SpecEffect.within {H : Spec.Hkdf} {before after : State}
+theorem SpecEffect.within {H : Hash → Spec.Hkdf} {before after : State}
     (hx : Record.WithinEpoch H before.writeKeys? after.writeKeys?) :
     SpecEffect H before after := by
   intro o ho
@@ -2165,7 +2171,7 @@ theorem SpecEffect.within {H : Spec.Hkdf} {before after : State}
   exact ⟨o, ⟨ha, ho.2⟩, hs⟩
 
 /-- Prefix a step with a state change that leaves the write keys alone. -/
-theorem SpecEffect.of_eq {H : Spec.Hkdf} {a b c : State} (h : SpecEffect H b c)
+theorem SpecEffect.of_eq {H : Hash → Spec.Hkdf} {a b c : State} (h : SpecEffect H b c)
     (hw : b.writeKeys? = a.writeKeys?) : SpecEffect H a c := by
   intro o ho
   have ho' : b.WriteEpoch H o := ⟨by rw [hw]; exact ho.1, ho.2⟩
@@ -2173,7 +2179,7 @@ theorem SpecEffect.of_eq {H : Spec.Hkdf} {a b c : State} (h : SpecEffect H b c)
   rw [hw] at hx
   exact ⟨o', ho'', hx⟩
 
-private theorem sealHandshakeFlight_epochs {H : Spec.Hkdf}
+private theorem sealHandshakeFlight_epochs {H : Hash → Spec.Hkdf}
     {keys keys' : Record.TrafficKeys} {flight : ByteArray} {offset : Nat}
     {wireBytes wireOut : ByteArray}
     (h : sealHandshakeFlight keys flight offset wireBytes = .ok (keys', wireOut)) :
@@ -2192,7 +2198,7 @@ private theorem sealHandshakeFlight_epochs {H : Spec.Hkdf}
     have : 0 < Record.maxPlaintextLength := by decide
     omega
 
-private theorem sealChunks_epochs {H : Spec.Hkdf} {keys keys' : Record.TrafficKeys}
+private theorem sealChunks_epochs {H : Hash → Spec.Hkdf} {keys keys' : Record.TrafficKeys}
     {plaintext : ByteArray} {offset : Nat} {records records' : Array ByteArray}
     (h : sealChunks keys plaintext offset records = .ok (keys', records')) :
     Record.WithinEpoch H (some keys) (some keys') := by
@@ -2210,7 +2216,7 @@ private theorem sealChunks_epochs {H : Spec.Hkdf} {keys keys' : Record.TrafficKe
     have : 0 < Record.maxPlaintextLength := by decide
     omega
 
-theorem sealApplication_epochs {H : Spec.Hkdf} {state : State} {plaintext : ByteArray}
+theorem sealApplication_epochs {H : Hash → Spec.Hkdf} {state : State} {plaintext : ByteArray}
     {out : Output} (h : sealApplication state plaintext = .ok out) :
     SpecEffect H state out.state := by
   unfold sealApplication at h
@@ -2230,7 +2236,7 @@ theorem sealApplication_epochs {H : Spec.Hkdf} {state : State} {plaintext : Byte
         exact sealChunks_epochs hs
   · cases h
 
-private theorem emitCloseNotify_epochs {H : Spec.Hkdf} {state next : State}
+private theorem emitCloseNotify_epochs {H : Hash → Spec.Hkdf} {state next : State}
     {wire : ByteArray} (h : emitCloseNotify state = .ok (next, wire)) :
     SpecEffect H state next := by
   unfold emitCloseNotify at h
@@ -2245,7 +2251,7 @@ private theorem emitCloseNotify_epochs {H : Spec.Hkdf} {state next : State}
     rw [requireWriteKeys_ok hk]
     exact Record.WithinEpoch.of_seal (liftRecord_ok hs)
 
-theorem closeNotify_epochs {H : Spec.Hkdf} {state : State} {out : Output}
+theorem closeNotify_epochs {H : Hash → Spec.Hkdf} {state : State} {out : Output}
     (h : closeNotify state = .ok out) : SpecEffect H state out.state := by
   unfold closeNotify at h
   simp only [pure_bind] at h
@@ -2256,7 +2262,7 @@ theorem closeNotify_epochs {H : Spec.Hkdf} {state : State} {out : Output}
   cases h
   exact emitCloseNotify_epochs hp
 
-theorem sealFatalAlert_epochs {H : Spec.Hkdf} {state : State} {description : UInt8}
+theorem sealFatalAlert_epochs {H : Hash → Spec.Hkdf} {state : State} {description : UInt8}
     {out : Output} (h : sealFatalAlert state description = .ok out) :
     SpecEffect H state out.state := by
   unfold sealFatalAlert at h
@@ -2278,7 +2284,7 @@ theorem sealFatalAlert_epochs {H : Spec.Hkdf} {state : State} {description : UIn
       cases h
       exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem processAlert_epochs {H : Spec.Hkdf} {state next : State}
+private theorem processAlert_epochs {H : Hash → Spec.Hkdf} {state next : State}
     {fragment : ByteArray} {duringHandshake : Bool} {wire : ByteArray}
     (h : processAlert state fragment duringHandshake = .ok (next, wire)) :
     SpecEffect H state next := by
@@ -2300,7 +2306,7 @@ private theorem processAlert_epochs {H : Spec.Hkdf} {state next : State}
 The reciprocal KeyUpdate is sealed under the old epoch, and only then is the
 traffic secret rolled forward to `HKDF-Expand-Label(old, "traffic upd", "", 32)`
 — a strictly later node of the schedule. -/
-private theorem sendKeyUpdateResponse_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem sendKeyUpdateResponse_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {wire : ByteArray}
     (h : sendKeyUpdateResponse state = .ok (next, wire)) :
     SpecEffect H state next := by
@@ -2315,12 +2321,17 @@ private theorem sendKeyUpdateResponse_epochs {H : Spec.Hkdf} (hi : Implements H)
     intro o ho
     have hw : state.writeKeys? = some keys := requireWriteKeys_ok hk
     have hE : Record.EpochOf H o (some keys) := by rw [← hw]; exact ho.1
-    obtain ⟨e, rfl, hsec⟩ := Record.EpochOf.some_inv hE
+    obtain ⟨e, rfl, hsec, hh⟩ := Record.EpochOf.some_inv' hE
     have hadv : advancedKeys.secret = e.secret H := by
       rw [Record.seal_secret_eq (liftRecord_ok hs)]; exact hsec
     have hupd := Record.TrafficKeys.update_spec hi (liftRecord_ok hu)
-    refine ⟨some e.next, ⟨Record.EpochOf.intro ?_, fun e' he' => ?_⟩, ?_⟩
-    · rw [hupd.secret_eq, hadv, Spec.Epoch.secret_next]
+    have hadvAead : advancedKeys.aead = keys.aead := by
+      rw [Record.seal_keys (liftRecord_ok hs)]
+    refine ⟨some e.next, ⟨Record.EpochOf.intro ?_ ?_, fun e' he' => ?_⟩, ?_⟩
+    · rw [hupd.secret_eq, hadv, Spec.Epoch.secret_next, hadvAead, hh]
+    · show e.hash = _
+      rw [Record.TrafficKeys.aead_update (liftRecord_ok hu), hadvAead]
+      exact hh
     · cases he'
       exact ho.2 e rfl
     · rw [hw]
@@ -2329,7 +2340,7 @@ private theorem sendKeyUpdateResponse_epochs {H : Spec.Hkdf} (hi : Implements H)
   · cases h
     exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem acceptKeyUpdate_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem acceptKeyUpdate_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : acceptKeyUpdate state message = .ok (next, wire)) :
     SpecEffect H state next := by
@@ -2353,7 +2364,7 @@ epoch the state keeps is `"s ap traffic"` — a strictly later node
 (`Spec.Label.stage`). That the server held no epoch beforehand is the
 `waitingClientHello` clause of `State.WellFormed`, and it is what rules out an
 epoch being revisited here. -/
-private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem completeClientHello_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {transcriptPrefix wire : ByteArray}
     (h : completeClientHello state hello group transcriptPrefix = .ok (next, wire))
@@ -2382,26 +2393,30 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
   have hgoal : ∀ (p₁ c₁ p₂ c₂ : ByteArray) (swk sak fk : Record.TrafficKeys)
       (n : State),
       Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected)
-        (TLS13.KeySchedule.deriveSecret p₁ "s hs traffic" c₁) = .ok swk →
+        (TLS13.KeySchedule.deriveSecret (suiteHash state) p₁ "s hs traffic" c₁) = .ok swk →
       Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected)
-        (TLS13.KeySchedule.deriveSecret p₂ "s ap traffic" c₂) = .ok sak →
+        (TLS13.KeySchedule.deriveSecret (suiteHash state) p₂ "s ap traffic" c₂) = .ok sak →
       Record.WithinEpoch H (some swk) (some fk) →
       n.writeKeys? = some sak → SpecEffect H state n := by
     intro p₁ c₁ p₂ c₂ swk sak fk n hd₁ hd₂ hfl hwk o ho
     have ho' : o = none := Record.EpochOf.none_inv (by rw [← hnone]; exact ho.1)
     subst ho'
-    have hswk' : swk.secret = (⟨p₁, .sHsTraffic, c₁, 0⟩ : Spec.Epoch).secret H :=
+    have hswk' : swk.secret =
+        (⟨p₁, .sHsTraffic, c₁, 0, suiteHash state⟩ : Spec.Epoch).secret H :=
       (Record.deriveTrafficKeys_spec hi hd₁).secret_eq.trans
-        (TLS13.KeySchedule.deriveSecret_spec hi p₁ .sHsTraffic c₁)
-    have hstep := hfl.apply (Record.EpochOf.intro hswk')
-    have hlt : (⟨p₁, Spec.Label.sHsTraffic, c₁, 0⟩ : Spec.Epoch).Lt
-        ⟨p₂, Spec.Label.sApTraffic, c₂, 0⟩ :=
+        (TLS13.KeySchedule.deriveSecret_spec (hi (suiteHash state)) p₁ .sHsTraffic c₁)
+    have hstep := hfl.apply (Record.EpochOf.intro hswk'
+      (by rw [Record.aead_deriveTrafficKeys hd₁]; rfl))
+    have hlt : (⟨p₁, Spec.Label.sHsTraffic, c₁, 0, suiteHash state⟩ : Spec.Epoch).Lt
+        ⟨p₂, Spec.Label.sApTraffic, c₂, 0, suiteHash state⟩ :=
       Or.inl (by exact (by decide : (1 : Nat) < 2))
-    refine ⟨some ⟨p₂, .sApTraffic, c₂, 0⟩, ⟨?_, fun e he => by cases he; rfl⟩, ?_⟩
+    refine ⟨some ⟨p₂, .sApTraffic, c₂, 0, suiteHash state⟩,
+      ⟨?_, fun e he => by cases he; rfl⟩, ?_⟩
     · rw [hwk]
       exact Record.EpochOf.intro
         ((Record.deriveTrafficKeys_spec hi hd₂).secret_eq.trans
-          (TLS13.KeySchedule.deriveSecret_spec hi p₂ .sApTraffic c₂))
+          (TLS13.KeySchedule.deriveSecret_spec (hi (suiteHash state)) p₂ .sApTraffic c₂))
+        (by rw [Record.aead_deriveTrafficKeys hd₂]; rfl)
     · rw [hnone, hwk]
       exact Record.SpecExtends.install.trans
         (hstep.2.trans (Record.SpecExtends.rekey (Record.EpochOf.secret_eq hstep.1)
@@ -2415,7 +2430,7 @@ private theorem completeClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
     exact hgoal _ _ _ _ _ _ _ _ (liftRecord_ok hswk) (liftRecord_ok hsak)
       (sealHandshakeFlight_epochs hflight) rfl
 
-private theorem sendHelloRetryRequest_epochs {H : Spec.Hkdf} {state next : State}
+private theorem sendHelloRetryRequest_epochs {H : Hash → Spec.Hkdf} {state next : State}
     {message : Handshake.Message} {hello : Handshake.ClientHello}
     {group : Handshake.NamedGroup} {wire : ByteArray}
     (h : sendHelloRetryRequest state message hello group = .ok (next, wire)) :
@@ -2432,7 +2447,7 @@ private theorem sendHelloRetryRequest_epochs {H : Spec.Hkdf} {state next : State
   · cases h
     exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem acceptClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem acceptClientHello_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {message : Handshake.Message} {wire : ByteArray}
     (h : acceptClientHello state message = .ok (next, wire))
     (hnone : state.writeKeys? = none) : SpecEffect H state next := by
@@ -2457,7 +2472,7 @@ private theorem acceptClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
                      exact completeClientHello_epochs hi h hnone)))
       | cases h
 
-private theorem acceptClientFinished_epochs {H : Spec.Hkdf} {state next : State}
+private theorem acceptClientFinished_epochs {H : Hash → Spec.Hkdf} {state next : State}
     {message : Handshake.Message}
     (h : acceptClientFinished state message = .ok next) :
     SpecEffect H state next := by
@@ -2467,7 +2482,7 @@ private theorem acceptClientFinished_epochs {H : Spec.Hkdf} {state next : State}
   repeat' first | (split at h) | (cases h)
   all_goals exact SpecEffect.within (Record.WithinEpoch.refl _)
 
-private theorem processHandshakeBuffer_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processHandshakeBuffer_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {wire : ByteArray}
     (h : processHandshakeBuffer state = .ok (next, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2499,7 +2514,7 @@ private theorem processHandshakeBuffer_epochs {H : Spec.Hkdf} (hi : Implements H
         exact SpecEffect.of_eq (acceptKeyUpdate_epochs hi h) rfl
       · cases h
 
-private theorem processProtectedRecord_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processProtectedRecord_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processProtectedRecord state record = .ok (next, plain, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2537,7 +2552,7 @@ private theorem processProtectedRecord_epochs {H : Spec.Hkdf} (hi : Implements H
            exact hw)
         | cases h
 
-private theorem feedPlaintextClientHello_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem feedPlaintextClientHello_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {fragment wire : ByteArray}
     (h : feedPlaintextClientHello state fragment = .ok (next, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2548,7 +2563,7 @@ private theorem feedPlaintextClientHello_epochs {H : Spec.Hkdf} (hi : Implements
     (wellFormed_transfer hinv rfl (.inl rfl) rfl rfl (.inl rfl))
   exact SpecEffect.of_eq hw rfl
 
-private theorem processRecord_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processRecord_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state next : State} {record : Record.RawRecord} {plain wire : ByteArray}
     (h : processRecord state record = .ok (next, plain, wire))
     (hinv : state.WellFormed) : SpecEffect H state next := by
@@ -2574,7 +2589,7 @@ private theorem processRecord_epochs {H : Spec.Hkdf} (hi : Implements H)
       | exact processProtectedRecord_epochs hi h hinv
       | cases h
 
-private theorem processRecords_epochs {H : Spec.Hkdf} (hi : Implements H)
+private theorem processRecords_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {records : List Record.RawRecord} :
     ∀ {state : State} {plaintext wireBytes : ByteArray} {out : Output},
       processRecords state records plaintext wireBytes = .ok out →
@@ -2598,7 +2613,7 @@ private theorem processRecords_epochs {H : Spec.Hkdf} (hi : Implements H)
           have h2 := ih h (processRecord_wellFormed hpr hinv)
           exact SpecEffect.trans h1 h2
 
-theorem feedWithFailure_epochs {H : Spec.Hkdf} (hi : Implements H)
+theorem feedWithFailure_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {initial : State} {chunk : ByteArray} {out : Output}
     (h : feedWithFailure initial chunk = .ok out) (hinv : initial.WellFormed) :
     SpecEffect H initial out.state := by
@@ -2612,7 +2627,7 @@ theorem feedWithFailure_epochs {H : Spec.Hkdf} (hi : Implements H)
         ⟨fun hc => hinv.1 hc, fun hp => hinv.2.1 hp, fun hp => hinv.2.2 hp⟩
       exact SpecEffect.of_eq hw rfl
 
-theorem feed_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State}
+theorem feed_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H) {state : State}
     {chunk : ByteArray} {out : Output} (h : feed state chunk = .ok out)
     (hinv : state.WellFormed) : SpecEffect H state out.state := by
   unfold feed at h
@@ -2624,7 +2639,7 @@ theorem feed_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State}
       cases h
       exact feedWithFailure_epochs hi hf hinv
 
-theorem step_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State} {op : Op}
+theorem step_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H) {state : State} {op : Op}
     {out : Output} (h : step state op = .ok out) (hinv : state.WellFormed) :
     SpecEffect H state out.state := by
   unfold step at h
@@ -2636,7 +2651,7 @@ theorem step_epochs {H : Spec.Hkdf} (hi : Implements H) {state : State} {op : Op
 
 /-- **Every epoch a run installs is a strictly later node of the RFC 8446 §7.1 /
 §7.2 key schedule than the one it replaces.** -/
-theorem run_epochs {H : Spec.Hkdf} (hi : Implements H) {ops : List Op} :
+theorem run_epochs {H : Hash → Spec.Hkdf} (hi : ImplementsAll H) {ops : List Op} :
     ∀ {state : State} {out : Output}, run state ops = .ok out →
       state.WellFormed → SpecEffect H state out.state := by
   induction ops with
@@ -2659,7 +2674,7 @@ theorem run_epochs {H : Spec.Hkdf} (hi : Implements H) {ops : List Op} :
           exact SpecEffect.trans h1 h2
 
 /-- A server that has not yet answered a ClientHello is in no epoch at all. -/
-private theorem writeEpoch_start {H : Spec.Hkdf} {state : State}
+private theorem writeEpoch_start {H : Hash → Spec.Hkdf} {state : State}
     (hinv : state.WellFormed)
     (hph : state.phase = .waitingClientHello ∨
       state.phase = .waitingSecondClientHello) :
@@ -2673,7 +2688,7 @@ from `start` — the traffic-secret tags form a strictly increasing RFC 8446
 AEAD key used with every nonce. The traces have the same nonce sequence, and
 the actual `(key, nonce)` pairs are duplicate-free under the explicit finite-run
 condition `aeadKeys.Nodup`. -/
-theorem run_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem run_nonce_trace_spec {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {ops : List Op} {state : State}
     {out : Output} (hinv : state.WellFormed)
     (hph : state.phase = .waitingClientHello ∨
@@ -2690,7 +2705,7 @@ theorem run_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
 
 /-- `run_nonce_trace_spec` for a single `feed` — which for a server covers the
 entire handshake. -/
-theorem feed_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem feed_nonce_trace_spec {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {state : State} {chunk : ByteArray}
     {out : Output} (hinv : state.WellFormed)
     (hph : state.phase = .waitingClientHello ∨
@@ -2706,7 +2721,7 @@ theorem feed_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
   exact hx.finite_nonce_trace ho'.1 ho'.valid
 
 /-- The finite, schedule-refined nonce trace for a server driven from `start`. -/
-theorem start_run_nonce_trace_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem start_run_nonce_trace_spec {H : Hash → Spec.Hkdf} (hi : ImplementsAll H)
     {config : Config} {ops : List Op}
     {out : Output} (h : run (start config) ops = .ok out) :
     ∃ secrets taggedNonces aeadKeys keyNonces,

@@ -1,5 +1,7 @@
 module
 
+public import TLS13.KeySchedule.Hash
+
 public section
 
 /-!
@@ -434,7 +436,9 @@ descriptors are equal exactly when these four structural components agree; two
 different descriptors may still evaluate to the same finite byte string.
 
 `updates` is unbounded, so this names every epoch a connection can reach no
-matter how many KeyUpdates it performs. -/
+matter how many KeyUpdates it performs. `hash` is the cipher suite hash the
+derivation ran under; the secrets of a descriptor are evaluated with the HKDF
+interface of that hash (`Epoch.secret` takes one interface per hash). -/
 structure Epoch where
   /-- The secret `HKDF-Expand-Label` was applied to. -/
   parent : ByteArray
@@ -444,14 +448,17 @@ structure Epoch where
   context : ByteArray
   /-- The number of §7.2 KeyUpdates performed since. -/
   updates : Nat
+  /-- The cipher suite hash. -/
+  hash : Hash
 
-/-- The §7.1 traffic secret an epoch starts from, before any KeyUpdate. -/
-@[expose] def Epoch.base (H : Hkdf) (e : Epoch) : ByteArray :=
-  expandLabel H e.parent e.label e.context H.hashLen
+/-- The §7.1 traffic secret an epoch starts from, before any KeyUpdate, under
+the HKDF interface `H e.hash` of its suite hash. -/
+@[expose] def Epoch.base (H : Hash → Hkdf) (e : Epoch) : ByteArray :=
+  expandLabel (H e.hash) e.parent e.label e.context (H e.hash).hashLen
 
 /-- The traffic secret an epoch is protecting records under. -/
-@[expose] def Epoch.secret (H : Hkdf) (e : Epoch) : ByteArray :=
-  trafficIter H (e.base H) e.updates
+@[expose] def Epoch.secret (H : Hash → Hkdf) (e : Epoch) : ByteArray :=
+  trafficIter (H e.hash) (e.base H) e.updates
 
 /-- An epoch descriptor names a real epoch only when its base secret is a §7.1
 derivation rather than itself a §7.2 update — otherwise `updates` would not
@@ -463,8 +470,8 @@ count the KeyUpdates. Every label a TLS 1.3 traffic epoch is derived under
 /-- The successor epoch a KeyUpdate installs. -/
 @[expose] def Epoch.next (e : Epoch) : Epoch := { e with updates := e.updates + 1 }
 
-theorem Epoch.secret_next (H : Hkdf) (e : Epoch) :
-    e.next.secret H = nextTrafficSecret H (e.secret H) := rfl
+theorem Epoch.secret_next (H : Hash → Hkdf) (e : Epoch) :
+    e.next.secret H = nextTrafficSecret (H e.hash) (e.secret H) := rfl
 
 theorem Epoch.next_valid {e : Epoch} (h : e.Valid) : e.next.Valid := h
 

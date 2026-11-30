@@ -27,33 +27,40 @@ serialization is pure Lean, so its wire image is proved outright.
 namespace TLS13
 namespace KeySchedule
 
-/-- `H` is an HKDF interface implemented by this repository's HACL\* SHA-256
-bindings. Refinement theorems take this as a hypothesis rather than fixing `H`,
-so they say something about the derivation structure and nothing about the
-primitive. -/
-structure Implements (H : Spec.Hkdf) : Prop where
+/-- `H` is an HKDF interface implemented by this repository's HACL\* bindings
+for the suite hash `hash`. Refinement theorems take this as a hypothesis rather
+than fixing `H`, so they say something about the derivation structure and
+nothing about the primitive. -/
+structure Implements (hash : Hash) (H : Spec.Hkdf) : Prop where
   /-- The interface's hash length is the suite's. -/
-  hashLen_eq : H.hashLen = hashLen
-  /-- `extract` is HKDF-Extract-SHA256. -/
-  extract_eq : ∀ salt ikm, H.extract salt ikm = HaclStar.Hkdf.extractSha256 salt ikm
-  /-- `expand` is HKDF-Expand-SHA256. -/
-  expand_eq : ∀ prk info len,
-    H.expand prk info len = HaclStar.Hkdf.expandSha256 prk info (UInt32.ofNat len)
+  hashLen_eq : H.hashLen = hash.length
+  /-- `extract` is the suite's HKDF-Extract. -/
+  extract_eq : ∀ salt ikm, H.extract salt ikm = hash.extract salt ikm
+  /-- `expand` is the suite's HKDF-Expand. -/
+  expand_eq : ∀ prk info len, H.expand prk info len = hash.expand prk info (UInt32.ofNat len)
 
-/-- The HACL\* SHA-256 instance of the interface. Nothing below needs it — the
-theorems are parametric — but it witnesses that `Implements` is inhabited, so
-none of them is vacuous. -/
-@[expose] def hacl : Spec.Hkdf where
-  hashLen := hashLen
-  extract := HaclStar.Hkdf.extractSha256
-  expand := fun prk info len => HaclStar.Hkdf.expandSha256 prk info (UInt32.ofNat len)
+/-- The HACL\* instance of the interface for `hash`. Nothing below needs it — the
+theorems are parametric — but it witnesses that `Implements` is inhabited for
+both suite hashes, so none of them is vacuous. -/
+@[expose] def hacl (hash : Hash) : Spec.Hkdf where
+  hashLen := hash.length
+  extract := hash.extract
+  expand := fun prk info len => hash.expand prk info (UInt32.ofNat len)
 
 /-- `Implements` is not vacuous. -/
-theorem hacl_implements : Implements hacl :=
+theorem hacl_implements (hash : Hash) : Implements hash (hacl hash) :=
   ⟨rfl, fun _ _ => rfl, fun _ _ _ => rfl⟩
 
+/-- One HKDF interface per suite hash, each implemented by the HACL\* bindings
+for that hash. The record layer and the engines take this family: every traffic
+epoch is evaluated with the interface of its own suite hash. -/
+abbrev ImplementsAll (H : Hash → Spec.Hkdf) : Prop := ∀ hash, Implements hash (H hash)
+
+/-- `ImplementsAll` is not vacuous. -/
+theorem hacl_implementsAll : ImplementsAll hacl := hacl_implements
+
 /-- The all-zero secret-sized string is the specification's. -/
-theorem zeros_eq : zeros = Spec.zeros hashLen := by rfl
+theorem zeros_eq (hash : Hash) : zeros hash = Spec.zeros hash.length := by rfl
 
 /-- **`hkdfLabel` serializes RFC 8446 §7.1's `HkdfLabel` structure.** Pure
 serialization, so this holds outright — no hypothesis about HKDF. Combined with
@@ -78,39 +85,41 @@ theorem hkdfLabel_bytes (length : Nat) (label context : ByteArray) :
 /-- **`expandLabel` is `HKDF-Expand-Label`**: the implementation expands the
 secret with the specification's `HkdfLabel` for that label, context and length,
 and asks for exactly that many bytes. -/
-theorem expandLabel_spec {H : Spec.Hkdf} (hi : Implements H) (secret : ByteArray)
-    (label : Spec.Label) (context : ByteArray) (length : Nat) :
-    expandLabel secret label.text context length =
+theorem expandLabel_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (secret : ByteArray) (label : Spec.Label) (context : ByteArray) (length : Nat) :
+    expandLabel hash secret label.text context length =
       Spec.expandLabel H secret label context length := by
   unfold expandLabel Spec.expandLabel
   rw [hi.expand_eq, hkdfLabel_encode]
 
 /-- **`deriveSecret` is `Derive-Secret`**: `HKDF-Expand-Label` with the
 transcript hash as context and `Hash.length` as the output length. -/
-theorem deriveSecret_spec {H : Spec.Hkdf} (hi : Implements H) (secret : ByteArray)
-    (label : Spec.Label) (transcriptHash : ByteArray) :
-    deriveSecret secret label.text transcriptHash =
+theorem deriveSecret_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (secret : ByteArray) (label : Spec.Label) (transcriptHash : ByteArray) :
+    deriveSecret hash secret label.text transcriptHash =
       Spec.deriveSecret H secret label transcriptHash := by
   unfold deriveSecret Spec.deriveSecret
   rw [hi.hashLen_eq, expandLabel_spec hi]
 
 /-- **The Early Secret is `HKDF-Extract(0, PSK)`.** -/
-theorem earlySecret_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs) :
-    earlySecret inp.psk = Spec.earlySecret H inp := by
+theorem earlySecret_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) : earlySecret hash inp.psk = Spec.earlySecret H inp := by
   unfold earlySecret Spec.earlySecret
   rw [hi.extract_eq, hi.hashLen_eq, ← zeros_eq]
 
 /-- The no-PSK case: the implementation's default IKM is the all-zero string. -/
-theorem earlySecret_noPsk_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs)
-    (hpsk : inp.psk = zeros) : earlySecret = Spec.earlySecret H inp := by
+theorem earlySecret_noPsk_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) (hpsk : inp.psk = zeros hash) :
+    earlySecret hash = Spec.earlySecret H inp := by
   rw [← earlySecret_spec hi inp, hpsk]
 
 /-- **The Handshake Secret is
 `HKDF-Extract(Derive-Secret(Early, "derived", ""), (EC)DHE)`** — note the
 *empty* transcript hash at the `"derived"` step, and that the salt is the Early
 Secret rather than the (EC)DHE input. -/
-theorem handshakeSecret_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs) :
-    handshakeSecret (earlySecret inp.psk) inp.ecdhe (inp.hash .empty) =
+theorem handshakeSecret_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) :
+    handshakeSecret hash (earlySecret hash inp.psk) inp.ecdhe (inp.hash .empty) =
       Spec.handshakeSecret H inp := by
   unfold handshakeSecret Spec.handshakeSecret
   rw [hi.extract_eq, ← earlySecret_spec hi, ← deriveSecret_spec hi]
@@ -119,8 +128,9 @@ theorem handshakeSecret_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inp
 /-- **The Master Secret is
 `HKDF-Extract(Derive-Secret(Handshake, "derived", ""), 0)`** — again the empty
 transcript hash, and the all-zero IKM. -/
-theorem masterSecret_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs) :
-    masterSecret (Spec.handshakeSecret H inp) (inp.hash .empty) =
+theorem masterSecret_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) :
+    masterSecret hash (Spec.handshakeSecret H inp) (inp.hash .empty) =
       Spec.masterSecret H inp := by
   unfold masterSecret Spec.masterSecret
   rw [hi.extract_eq, hi.hashLen_eq, ← zeros_eq, ← deriveSecret_spec hi]
@@ -128,11 +138,12 @@ theorem masterSecret_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs
 
 /-- The extract chain, as the engines build it: Early from the PSK, Handshake
 from Early and the (EC)DHE secret, Master from Handshake. -/
-theorem secret_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs) :
-    earlySecret inp.psk = Spec.secret H inp .early ∧
-    handshakeSecret (earlySecret inp.psk) inp.ecdhe (inp.hash .empty) =
+theorem secret_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) :
+    earlySecret hash inp.psk = Spec.secret H inp .early ∧
+    handshakeSecret hash (earlySecret hash inp.psk) inp.ecdhe (inp.hash .empty) =
       Spec.secret H inp .handshake ∧
-    masterSecret (Spec.secret H inp .handshake) (inp.hash .empty) =
+    masterSecret hash (Spec.secret H inp .handshake) (inp.hash .empty) =
       Spec.secret H inp .master :=
   ⟨earlySecret_spec hi inp, handshakeSecret_spec hi inp, masterSecret_spec hi inp⟩
 
@@ -141,9 +152,9 @@ implementation's `deriveSecret` applied to a node's parent secret, the text of
 its label and the hash of the transcript it binds is exactly the specification's
 value for that node — so a call site that passes the wrong parent, the wrong
 label or the wrong transcript cannot satisfy this equation. -/
-theorem derived_spec {H : Spec.Hkdf} (hi : Implements H) (inp : Spec.Inputs)
-    (d : Spec.Derived) :
-    deriveSecret (Spec.secret H inp d.parent) d.label.text (inp.hash d.context) =
+theorem derived_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) (d : Spec.Derived) :
+    deriveSecret hash (Spec.secret H inp d.parent) d.label.text (inp.hash d.context) =
       Spec.derived H inp d :=
   deriveSecret_spec hi _ _ _
 
@@ -156,21 +167,22 @@ hypotheses, so an engine law can discharge them one equation at a time. -/
 
 /-- The Handshake Secret as an engine builds it: from the default (all-zero)
 PSK, the ECDHE shared secret, and the hash of the empty transcript. -/
-theorem handshakeSecret_node_spec {H : Spec.Hkdf} (hi : Implements H)
-    (inp : Spec.Inputs) {shared emptyHash : ByteArray} (hpsk : inp.psk = zeros)
+theorem handshakeSecret_node_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
+    (inp : Spec.Inputs) {shared emptyHash : ByteArray} (hpsk : inp.psk = zeros hash)
     (hecdhe : inp.ecdhe = shared) (hempty : inp.hash .empty = emptyHash) :
-    handshakeSecret earlySecret shared emptyHash = Spec.secret H inp .handshake := by
+    handshakeSecret hash (earlySecret hash) shared emptyHash =
+      Spec.secret H inp .handshake := by
   have h := handshakeSecret_spec hi inp
   rw [hpsk, hecdhe, hempty] at h
   exact h
 
 /-- The Master Secret as an engine builds it: from the handshake secret it
 stored and the hash of the empty transcript. -/
-theorem masterSecret_node_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem masterSecret_node_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
     (inp : Spec.Inputs) {handshake emptyHash : ByteArray}
     (hhandshake : handshake = Spec.secret H inp .handshake)
     (hempty : inp.hash .empty = emptyHash) :
-    masterSecret handshake emptyHash = Spec.secret H inp .master := by
+    masterSecret hash handshake emptyHash = Spec.secret H inp .master := by
   have h := masterSecret_spec hi inp
   rw [hempty] at h
   rw [hhandshake]
@@ -180,11 +192,11 @@ theorem masterSecret_node_spec {H : Spec.Hkdf} (hi : Implements H)
 and the transcript hash it just computed. The hypotheses are exactly "this is
 the RFC's parent" and "this is the RFC's transcript"; the label comes from the
 node itself, so a mistyped label cannot satisfy the conclusion. -/
-theorem deriveSecret_node_spec {H : Spec.Hkdf} (hi : Implements H)
+theorem deriveSecret_node_spec {hash : Hash} {H : Spec.Hkdf} (hi : Implements hash H)
     (inp : Spec.Inputs) (d : Spec.Derived) {parentSecret transcriptHash : ByteArray}
     (hparent : parentSecret = Spec.secret H inp d.parent)
     (hhash : inp.hash d.context = transcriptHash) :
-    deriveSecret parentSecret d.label.text transcriptHash = Spec.derived H inp d := by
+    deriveSecret hash parentSecret d.label.text transcriptHash = Spec.derived H inp d := by
   rw [hparent, ← hhash]
   exact derived_spec hi inp d
 

@@ -34,7 +34,7 @@ private def opensslVectors : IO Nat := do
     let [secret, label, length, expected] := fields
       | throw (IO.userError s!"openssl-exporter.txt row {i}: expected 4 fields")
     let some length := length.toNat? | throw (IO.userError s!"row {i}: length")
-    let got := TLS13.KeySchedule.exporter (Hex.decode! secret) label
+    let got := TLS13.KeySchedule.exporter .sha256 (Hex.decode! secret) label
       (sha256 ByteArray.empty) (sha256 ByteArray.empty) length
     check s!"exporter {i} ({label}, {length}): got {Hex.encode got}, want {expected}"
       (Hex.encode got == expected)

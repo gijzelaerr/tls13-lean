@@ -264,9 +264,9 @@ def certificateVerifySchemeCompatible
 transcript hash. This stack negotiates SHA-256 only. -/
 def serverCertificateVerifyContent (transcriptHash : ByteArray) :
     Except String ByteArray := do
-  unless transcriptHash.size == HaclStar.sha256DigestLen do
-    throw s!"CertificateVerify transcript hash must contain exactly \
-      {HaclStar.sha256DigestLen} bytes"
+  -- SHA-256 or SHA-384, the two TLS 1.3 suite hashes.
+  unless transcriptHash.size == 32 || transcriptHash.size == 48 do
+    throw "CertificateVerify transcript hash must contain 32 or 48 bytes"
   let spaces := ByteArray.mk (Array.replicate 64 0x20)
   let context := "TLS 1.3, server CertificateVerify".toUTF8
   pure (((spaces ++ context).push 0x00) ++ transcriptHash)
@@ -274,8 +274,8 @@ def serverCertificateVerifyContent (transcriptHash : ByteArray) :
 /-- Role-separated RFC 8446 client CertificateVerify input. -/
 def clientCertificateVerifyContent (transcriptHash : ByteArray) :
     Except String ByteArray := do
-  unless transcriptHash.size == HaclStar.sha256DigestLen do
-    throw "CertificateVerify transcript hash must contain exactly 32 bytes"
+  unless transcriptHash.size == 32 || transcriptHash.size == 48 do
+    throw "CertificateVerify transcript hash must contain 32 or 48 bytes"
   let spaces := ByteArray.mk (Array.replicate 64 0x20)
   pure (((spaces ++ "TLS 1.3, client CertificateVerify".toUTF8).push 0) ++ transcriptHash)
 

@@ -298,8 +298,8 @@ private def requireWriteKeys (state : State) : Except Error Record.TrafficKeys :
   | some keys => pure keys
   | none => throw (.internalState "missing write traffic keys")
 
-private def emptyTranscriptHash : ByteArray :=
-  HaclStar.sha256 ByteArray.empty
+private def emptyTranscriptHash (hash : TLS13.KeySchedule.Hash) : ByteArray :=
+  hash.digest ByteArray.empty
 
 private theorem liftHandshake_ok {α : Type} {result : Except String α}
     {value : α} (h : liftHandshake result = .ok value) : result = .ok value := by
@@ -343,10 +343,11 @@ def constantTimeEq (left right : ByteArray) : Bool :=
         different := different ||| (left.get! i ^^^ right.get! i)
       return different == 0
 
-def finishedVerifyData (trafficSecret transcriptHash : ByteArray) : ByteArray :=
-  let finishedKey := TLS13.KeySchedule.expandLabel trafficSecret "finished"
-    ByteArray.empty TLS13.KeySchedule.hashLen
-  HaclStar.hmacSha256 finishedKey transcriptHash
+def finishedVerifyData (hash : TLS13.KeySchedule.Hash) (trafficSecret transcriptHash : ByteArray) :
+    ByteArray :=
+  let finishedKey := TLS13.KeySchedule.expandLabel hash trafficSecret "finished"
+    ByteArray.empty hash.length
+  hash.hmac finishedKey transcriptHash
 
 private def validCompatibilityChangeCipherSpec (fragment : ByteArray) : Bool :=
   fragment.size == 1 && fragment.get! 0 == 1
@@ -374,6 +375,10 @@ def supportedCipherSuites : Array UInt16 :=
 /-- The record AEAD of a selected suite (`cipherSuiteSelected`). -/
 def aeadOfSuite (suite : Option UInt16) : Record.Aead :=
   if suite == some Handshake.tlsAes128GcmSha256 then .aes128Gcm else .chacha20Poly1305
+
+/-- The hash of the selected suite. -/
+def suiteHash (state : State) : TLS13.KeySchedule.Hash :=
+  (aeadOfSuite state.cipherSuiteSelected).hash
 
 /-- The first suite in the server's preference order that the client offers
 and the server implements. -/
@@ -633,15 +638,15 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
   let serverHello ← liftHandshake
     (Handshake.encodeServerHello state.serverRandom hello.legacySessionId group serverPublic
       (state.cipherSuiteSelected.getD Handshake.tlsChaCha20Poly1305Sha256))
-  let earlySecret := TLS13.KeySchedule.earlySecret
+  let earlySecret := TLS13.KeySchedule.earlySecret (suiteHash state)
   let handshakeSecret :=
-    TLS13.KeySchedule.handshakeSecret earlySecret sharedSecret emptyTranscriptHash
+    TLS13.KeySchedule.handshakeSecret (suiteHash state) earlySecret sharedSecret (emptyTranscriptHash (suiteHash state))
   let transcript := transcriptPrefix ++ serverHello.encoded
-  let serverHelloHash := HaclStar.sha256 transcript
+  let serverHelloHash := (suiteHash state).digest transcript
   let clientHandshakeSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "c hs traffic" serverHelloHash
+    TLS13.KeySchedule.deriveSecret (suiteHash state) handshakeSecret "c hs traffic" serverHelloHash
   let serverHandshakeSecret :=
-    TLS13.KeySchedule.deriveSecret handshakeSecret "s hs traffic" serverHelloHash
+    TLS13.KeySchedule.deriveSecret (suiteHash state) handshakeSecret "s hs traffic" serverHelloHash
   let serverWriteKeys ← liftRecord
     (Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected) serverHandshakeSecret)
   let clientReadKeys ← liftRecord
@@ -658,7 +663,7 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
 
   -- CertificateVerify: sign the standard content over the transcript hash.
   let certVerifyContent ←
-    match TLS13.X509.Signature.serverCertificateVerifyContent (HaclStar.sha256 transcript) with
+    match TLS13.X509.Signature.serverCertificateVerifyContent ((suiteHash state).digest transcript) with
     | .ok content => pure content
     | .error message => throw (.internalState message)
   let signature := HaclStar.Signature.ed25519Sign state.signingKey certVerifyContent
@@ -669,20 +674,21 @@ def completeClientHello (state : State) (hello : Handshake.ClientHello)
   let transcript := transcript ++ certVerify.encoded
 
   -- Server Finished.
-  let serverVerifyData := finishedVerifyData serverHandshakeSecret (HaclStar.sha256 transcript)
+  let serverVerifyData := finishedVerifyData (suiteHash state) serverHandshakeSecret ((suiteHash state).digest transcript)
   let serverFinished ← liftHandshake (Handshake.encodeFinished serverVerifyData)
   let transcript := transcript ++ serverFinished.encoded
-  let finishedHash := HaclStar.sha256 transcript
+  let finishedHash := (suiteHash state).digest transcript
 
   -- The client's Finished is over the transcript through the server Finished.
-  let expectedClientFinished := finishedVerifyData clientHandshakeSecret finishedHash
+  let expectedClientFinished := finishedVerifyData (suiteHash state) clientHandshakeSecret finishedHash
 
   -- Application-traffic keys.
-  let masterSecret := TLS13.KeySchedule.masterSecret handshakeSecret emptyTranscriptHash
+  let masterSecret := TLS13.KeySchedule.masterSecret (suiteHash state) handshakeSecret
+    (emptyTranscriptHash (suiteHash state))
   let serverApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "s ap traffic" finishedHash
+    TLS13.KeySchedule.deriveSecret (suiteHash state) masterSecret "s ap traffic" finishedHash
   let clientApplicationSecret :=
-    TLS13.KeySchedule.deriveSecret masterSecret "c ap traffic" finishedHash
+    TLS13.KeySchedule.deriveSecret (suiteHash state) masterSecret "c ap traffic" finishedHash
   let serverApplicationKeys ← liftRecord
     (Record.deriveTrafficKeys (aeadOfSuite state.cipherSuiteSelected) serverApplicationSecret)
   let clientApplicationKeys ← liftRecord
@@ -737,7 +743,7 @@ def sendHelloRetryRequest (state : State) (message : Handshake.Message)
     (Handshake.encodeHelloRetryRequest hello.legacySessionId group
       (state.cipherSuiteSelected.getD Handshake.tlsChaCha20Poly1305Sha256))
   let messageHash ← liftHandshake
-    (Handshake.frame Handshake.messageHashType (HaclStar.sha256 message.encoded))
+    (Handshake.frame Handshake.messageHashType ((suiteHash state).digest message.encoded))
   let retryWire ← liftRecord (Record.encodePlaintext .handshake retry.encoded)
   let sendCompatibilityCcs := !hello.legacySessionId.isEmpty
   let ccsWire ←
@@ -821,7 +827,7 @@ private def acceptClientAuthentication (state : State) (message : Handshake.Mess
   let some secret := state.clientHandshakeSecret?
     | throw (.internalState "missing client handshake secret")
   let transcript := state.transcript ++ message.encoded
-  let expected := finishedVerifyData secret (HaclStar.sha256 transcript)
+  let expected := finishedVerifyData (suiteHash state) secret ((suiteHash state).digest transcript)
   if !state.clientCertificateReceived then
     unless message.msgType == Handshake.certificateType do
       throw (.unexpectedHandshake state.phase message.msgType)
@@ -864,7 +870,7 @@ private def acceptClientAuthentication (state : State) (message : Handshake.Mess
       | throw .badClientCertificate
     unless verify.algorithm == Handshake.ed25519 &&
         TLS13.X509.Signature.verifyClientCertificateVerify
-          leaf.tbsCertificate.subjectPublicKeyInfo (HaclStar.sha256 state.transcript)
+          leaf.tbsCertificate.subjectPublicKeyInfo ((suiteHash state).digest state.transcript)
           verify.signature do
       throw .clientCertificateVerifyFailed
     pure { state with
