@@ -144,3 +144,43 @@ jobs:
             grep -q "^OK" <<< "$out"
             grep -q "NEGOTIATED suite=(some ${suite##*:})" "$dir/lean-server.log"
           done
+      # Client authentication under TLS_AES_256_GCM_SHA384, both roles, with the
+      # Test/Fixtures/Identity Ed25519 credentials. openssl s_server -Verify 1
+      # demands a client certificate and checks the Lean client's
+      # CertificateVerify and Finished, both over SHA-384, with and without a
+      # HelloRetryRequest; then openssl s_client authenticates to the Lean server.
+      - name: Client authentication under SHA-384 against openssl
+        run: |
+          id=Test/Fixtures/Identity
+          dir=$(mktemp -d)
+          for case in "X25519||false" "P-256|--p256-retry|true"; do
+            IFS='|' read -r groups client_opts hrr <<< "$case"
+            (sleep 3; echo "pong from openssl"; sleep 5) | openssl s_server -accept 18447 -tls1_3 \
+              -ciphersuites TLS_AES_256_GCM_SHA384 -groups "$groups" -cert "$id/server.pem" \
+              -key "$id/server-key.pem" -CAfile "$id/root.pem" -Verify 1 -verify_return_error \
+              > "$dir/server.log" 2>&1 &
+            server=$!
+            sleep 1
+            # shellcheck disable=SC2086
+            out=$(timeout 30 .lake/build/bin/tls-external-client 18447 --aes256 --mtls $client_opts)
+            sleep 1
+            kill "$server" 2>/dev/null || true; wait "$server" || true
+            echo "$groups $client_opts: $out"
+            grep -q "aead=Tls.Record.Aead.aes256Gcm hrr=$hrr" <<< "$out"
+            grep -q "REPLY pong from openssl" <<< "$out"
+            grep -q "hello from tls13-lean" "$dir/server.log"
+            grep -q "depth=0 CN *= *client" "$dir/server.log"
+          done
+          TLS13_TEST_CLIENT_CA=$id/root.pem .lake/build/bin/tls-external-server 18448 \
+            > "$dir/lean-server.log" 2>&1 &
+          server=$!
+          for _ in $(seq 50); do grep -q READY "$dir/lean-server.log" && break; sleep 0.2; done
+          out=$(printf 'GET / HTTP/1.1\r\nHost: localhost\r\n\r\n' | timeout 30 openssl s_client \
+            -connect 127.0.0.1:18448 -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 -servername localhost \
+            -cert "$id/client.pem" -key "$id/client-key.pem" -cert_chain "$id/root.pem" -ign_eof 2>&1)
+          wait "$server"
+          grep NEGOTIATED "$dir/lean-server.log"
+          grep -q "Cipher is TLS_AES_256_GCM_SHA384" <<< "$out"
+          grep -q "^OK" <<< "$out"
+          grep -q "NEGOTIATED suite=(some 4866)" "$dir/lean-server.log"
+          grep -q "^CLIENT_CERTIFICATES 2$" "$dir/lean-server.log"

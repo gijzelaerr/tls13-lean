@@ -29,6 +29,108 @@ private def key (name : String) : IO ByteArray := do
 
 private def bytes (value : UInt8) : ByteArray := ByteArray.mk (Array.replicate 32 value)
 
+/-- Drive a client and a server to completion, alternating flights, so a
+HelloRetryRequest round trip fits too. -/
+private def handshake (label : String) (client : Client.Config) (server : Server.Config) :
+    IO (Client.State × Server.State) := do
+  let start ← get (Client.start client)
+  let mut client := start.state
+  let mut server := Server.start server
+  let mut toServer := start.wireBytes
+  for _ in [0:6] do
+    if client.connected && server.connected then break
+    let s ← get (Server.feed server toServer)
+    server := s.state
+    if server.connected || s.wireBytes.isEmpty then break
+    let c ← get (Client.feed client s.wireBytes)
+    client := c.state
+    toServer := c.wireBytes
+  unless client.connected && server.connected do
+    throw (IO.userError s!"{label}: handshake did not complete")
+  pure (client, server)
+
+/-- Client authentication under `TLS_AES_256_GCM_SHA384`: CertificateRequest,
+the client Certificate and CertificateVerify, and both Finished messages run
+on SHA-384. The client's authentication flight is decrypted and compared with
+one computed here directly from HACL\* SHA-384 and HMAC-SHA384, and the server
+refuses a CertificateVerify or Finished computed with SHA-256 instead. -/
+private def sha384ClientAuthentication (config : Client.Config) (server : Server.Config)
+    (clientDer rootDer clientKey : ByteArray) : IO Unit := do
+  let config := { config with
+    cipherSuites := #[Handshake.tlsAes256GcmSha384, Handshake.tlsAes128GcmSha256] }
+  let server := { server with cipherSuites := #[Handshake.tlsAes256GcmSha384] }
+  -- End to end, with and without a HelloRetryRequest (an empty first key_share
+  -- makes the server retry to X25519, so CH1 enters the transcript as a
+  -- SHA-384 message_hash).
+  for (label, retry) in [("SHA-384 mTLS", false), ("SHA-384 mTLS after HelloRetryRequest", true)] do
+    let (client, connected) ← handshake label
+      (if retry then { config with x25519KeyShare := false } else config) server
+    check s!"{label}: suite" (client.aead == .aes256Gcm &&
+      connected.cipherSuiteSelected == some Handshake.tlsAes256GcmSha384)
+    check s!"{label}: HelloRetryRequest" (client.helloRetried == retry)
+    check s!"{label}: client chain" (connected.peerCertificates.size == 2 &&
+      connected.peerCertificates[0]!.encoded == clientDer)
+    let request ← get (Client.sealApplication client "sha384 request".toUTF8)
+    let delivered ← get (Server.feed connected request.wireBytes)
+    check s!"{label}: application data" (delivered.plaintext == "sha384 request".toUTF8)
+    let reply ← get (Server.sealApplication delivered.state "sha384 reply".toUTF8)
+    let received ← get (Client.feed request.state reply.wireBytes)
+    check s!"{label}: reply" (received.plaintext == "sha384 reply".toUTF8)
+
+  -- The server flight, then the authentication flight recomputed by hand.
+  let hello ← get (Client.start config)
+  let flight ← get (Server.feed (Server.start server) hello.wireBytes)
+  let waiting := flight.state
+  let some clientSecret := waiting.clientHandshakeSecret?
+    | throw (IO.userError "SHA-384 mTLS: no client handshake traffic secret")
+  check "SHA-384 mTLS: 48-byte client handshake traffic secret" (clientSecret.size == 48)
+  let readKeys := waiting.readKeys?.getD default
+  let certificate ← get (Handshake.encodeClientCertificate #[clientDer, rootDer])
+  let throughCertificate := waiting.transcript ++ certificate.encoded
+  let certificateVerify (transcriptHash : ByteArray) : IO Handshake.Message := do
+    let content ← get (TLS13.X509.Signature.clientCertificateVerifyContent transcriptHash)
+    get (Handshake.encodeCertificateVerify Handshake.ed25519
+      (HaclStar.Signature.ed25519Sign clientKey content))
+  let verify384 ← certificateVerify (HaclStar.sha384 throughCertificate)
+  let verify256 ← certificateVerify (HaclStar.sha256 throughCertificate)
+  let throughVerify := throughCertificate ++ verify384.encoded
+  let finished384 ← get (Handshake.encodeFinished (HaclStar.hmacSha384
+    (TLS13.KeySchedule.expandLabel .sha384 clientSecret "finished" .empty 48)
+    (HaclStar.sha384 throughVerify)))
+  let finished256 ← get (Handshake.encodeFinished (HaclStar.hmacSha256
+    (TLS13.KeySchedule.expandLabel .sha256 clientSecret "finished" .empty 32)
+    (HaclStar.sha256 throughVerify)))
+  check "SHA-384 mTLS: 48-byte Finished" (finished384.body.size == 48)
+  let expected := certificate.encoded ++ verify384.encoded ++ finished384.encoded
+
+  -- What the client sent, decrypted with the server's read keys.
+  let response ← get (Client.feed hello.state flight.wireBytes)
+  check "SHA-384 mTLS: client connected" response.state.connected
+  let (_, records) ← get (({} : Record.Decoder).feed response.wireBytes)
+  let mut keys := readKeys
+  let mut sent := ByteArray.empty
+  for record in records do
+    if record.contentType == .applicationData then
+      let (next, plaintext) ← get (Record.«open» keys record)
+      keys := next
+      check "SHA-384 mTLS: client flight is handshake" (plaintext.contentType == .handshake)
+      sent := sent ++ plaintext.fragment
+  check "SHA-384 mTLS: client Certificate, CertificateVerify and Finished differ from SHA-384"
+    (sent == expected)
+
+  let sealFlight (messages : ByteArray) : IO ByteArray := do
+    let (_, wire) ← get (Record.«seal» readKeys .handshake messages)
+    pure wire
+  let accepted ← get (Server.feed waiting (← sealFlight expected))
+  check "SHA-384 mTLS: hand-computed flight" (accepted.state.connected &&
+    accepted.state.peerCertificates.size == 2)
+  rejected "SHA-384 mTLS: CertificateVerify over a SHA-256 transcript hash"
+    (Server.feed waiting (← sealFlight
+      (certificate.encoded ++ verify256.encoded ++ finished384.encoded)))
+  rejected "SHA-384 mTLS: Finished computed with SHA-256"
+    (Server.feed waiting (← sealFlight
+      (certificate.encoded ++ verify384.encoded ++ finished256.encoded)))
+
 def main : IO Unit := do
   let (rootDer, root) ← load "root"
   let (clientDer, clientCert) ← load "client"
@@ -144,4 +246,5 @@ def main : IO Unit := do
   let badSignature := HaclStar.Signature.ed25519Sign clientKey serverContent
   check "reject reflected server signature" (!TLS13.X509.Signature.verifyClientCertificateVerify
     clientCert.tbsCertificate.subjectPublicKeyInfo (bytes 5) badSignature)
-  IO.println "workload identity: purpose, trust, mTLS, fragmentation, rotation, and negative tests passed"
+  sha384ClientAuthentication config server clientDer rootDer clientKey
+  IO.println "workload identity: purpose, trust, mTLS (SHA-256 and SHA-384), fragmentation, rotation, and negative tests passed"
