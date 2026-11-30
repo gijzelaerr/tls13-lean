@@ -674,6 +674,20 @@ sources build on both. Two things keep them compatible:
 - The proofs keep the `if_pos` / `if_neg` / `if_false` names, which `v4.36.0`
   deprecates (with warnings) and the pinned nightly has no replacement for.
 
+### Siemens S7 probe
+
+`lake build tls13-s7probe` builds a small tool that opens an S7CommPlus TLS
+session to a Siemens S7-1200/1500 PLC with this client, over Lean sockets:
+
+```sh
+.lake/build/bin/tls13-s7probe 192.0.2.10 102 --sha256
+```
+
+- **ISO-on-TCP setup:** it sends a COTP Connection Request to `SIMATIC-ROOT-HMI`, then the S7CommPlus InitSSL request.
+- **TLS:** TLS 1.3 runs inside COTP Data units. The PLC certificate is self-signed, so the probe skips chain and hostname validation, though CertificateVerify is still checked. It prints the certificate's SHA-256 so you can compare it by hand.
+- **Check and report:** it sends an S7CommPlus CreateObject, then prints the start of the reply, the negotiated suite and group, whether a HelloRetryRequest happened, and 32 bytes of the `EXPERIMENTAL-probe` exporter.
+- **`--hrr-empty` / `--hrr-p256only`:** the first ClientHello still lists X25519 and P-256 in supported_groups, but its key_share is empty (`Config.x25519KeyShare := false`, `p256KeyShare := false`) or holds only P-256 (`x25519KeyShare := false`). The empty form forces a HelloRetryRequest. The P-256-only form lets the PLC accept P-256 or retry to X25519. Either way it exercises the client's retry path against a real device, and the probe prints `HRR yes, selected <group>, cookie <yes|no>`.
+
 ## Coverage summary
 
 The implemented surface comprises the HACL\* FFI, key schedule, record layer,

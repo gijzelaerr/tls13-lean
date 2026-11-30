@@ -50,6 +50,11 @@ structure Config where
   sent in a second ClientHello if the server asks for it with a
   HelloRetryRequest. -/
   p256KeyShare : Bool := true
+  /-- Whether the first ClientHello carries the X25519 share. X25519 stays in
+  supported_groups either way. With this and `p256KeyShare` both false, the
+  first key_share is empty, so the server must send a HelloRetryRequest naming
+  the group it wants (useful to exercise the retry against a real peer). -/
+  x25519KeyShare : Bool := true
   legacySessionId : ByteArray := ByteArray.empty
   serverName : Option String := none
   /-- ALPN protocols to offer, in preference order (empty omits ALPN). -/
@@ -428,6 +433,7 @@ def start (config : Config) : Except Error Output := do
     legacySessionId := config.legacySessionId
     alpnProtocols := config.alpnProtocols
     p256Advertised := p256PublicKey.isSome
+    x25519KeyShare := config.x25519KeyShare
   }
   let hello ← liftHandshake <| Handshake.encodeClientHello helloConfig
   let wireBytes ← liftRecord <| Record.encodePlaintext .handshake hello.encoded
@@ -439,7 +445,9 @@ def start (config : Config) : Except Error Output := do
     legacySessionId := config.legacySessionId
     offeredCipherSuites :=
       #[Handshake.tlsAes128GcmSha256, Handshake.tlsChaCha20Poly1305Sha256]
-    offeredKeyShareGroups := if shareP256 then #[.x25519, .secp256r1] else #[.x25519]
+    offeredKeyShareGroups :=
+      (if config.x25519KeyShare then #[.x25519] else #[]) ++
+        (if shareP256 then #[.secp256r1] else #[])
     advertisedGroups :=
       if config.p256Private.isSome then #[.x25519, .secp256r1] else #[.x25519]
     clientHelloConfig? := some helloConfig
