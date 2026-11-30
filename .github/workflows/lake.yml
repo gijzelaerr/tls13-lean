@@ -46,8 +46,6 @@ jobs:
             -subj /CN=localhost -days 1 -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
           for suite in TLS_AES_128_GCM_SHA256:aes128Gcm TLS_CHACHA20_POLY1305_SHA256:chacha20Poly1305 \
               TLS_AES_256_GCM_SHA384:aes256Gcm; do
-            # The client offers AES-256 only with --aes256.
-            offer=""; [ "${suite%%:*}" = TLS_AES_256_GCM_SHA384 ] && offer=--aes256
             # server groups and flags | client flags | expected HelloRetryRequest.
             # With --p256-retry the client shares only X25519, so a P-256-only
             # server must retry; -stateless makes OpenSSL's retry carry a cookie.
@@ -63,7 +61,7 @@ jobs:
               server=$!
               sleep 1
               # shellcheck disable=SC2086
-              out=$(timeout 30 .lake/build/bin/tls-external-client 18443 $offer $client_opts)
+              out=$(timeout 30 .lake/build/bin/tls-external-client 18443 $client_opts)
               sleep 1
               kill "$server" 2>/dev/null || true; wait "$server" || true
               echo "${suite%%:*} $server_opts $client_opts: $out"
@@ -91,7 +89,7 @@ jobs:
               -key "$dir/key.pem" -msg > "$dir/server.log" 2>&1 &
             server=$!
             sleep 1
-            out=$(timeout 30 .lake/build/bin/tls-external-client 18445 --aes256)
+            out=$(timeout 30 .lake/build/bin/tls-external-client 18445)
             sleep 1
             kill "$server" 2>/dev/null || true; wait "$server" || true
             echo "$ku: $out"
@@ -100,6 +98,32 @@ jobs:
             if [ "$ku" = K ]; then
               grep -q "<<< TLS 1.3, Handshake \[length 0005\], KeyUpdate" "$dir/server.log"
             fi
+          done
+      # The client's suite order against openssl s_server offering both AES
+      # suites, AES-128 first, and honouring the client's order (OpenSSL's
+      # default): the default offer selects AES-256-GCM, also after a
+      # HelloRetryRequest, and --no-aes256 falls back to AES-128-GCM. --aes256
+      # is the old opt-in flag, now a no-op.
+      - name: Client suite order against openssl s_server
+        run: |
+          dir=$(mktemp -d)
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes \
+            -subj /CN=localhost -days 1 -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+          for case in "|aes256Gcm|false" "--aes256|aes256Gcm|false" "--no-aes256|aes128Gcm|false" \
+              "--empty-key-share|aes256Gcm|true"; do
+            IFS='|' read -r client_opts aead hrr <<< "$case"
+            (sleep 3; echo "pong from openssl"; sleep 5) | openssl s_server -accept 18446 -tls1_3 \
+              -ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384 \
+              -cert "$dir/cert.pem" -key "$dir/key.pem" > "$dir/server.log" 2>&1 &
+            server=$!
+            sleep 1
+            # shellcheck disable=SC2086
+            out=$(timeout 30 .lake/build/bin/tls-external-client 18446 $client_opts)
+            sleep 1
+            kill "$server" 2>/dev/null || true; wait "$server" || true
+            echo "${client_opts:-default}: $out"
+            grep -q "aead=Tls.Record.Aead.$aead hrr=$hrr" <<< "$out"
+            grep -q "REPLY pong from openssl" <<< "$out"
           done
       # The Lean server against openssl s_client, one suite at a time.
       - name: Server against openssl s_client

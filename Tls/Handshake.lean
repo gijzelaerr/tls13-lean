@@ -461,7 +461,8 @@ structure ClientHelloConfig where
   server that wants P-256 answers with a HelloRetryRequest. -/
   p256Advertised : Bool := false
   /-- TLS 1.3 cipher suites to offer, in client preference order. -/
-  cipherSuites : Array UInt16 := #[tlsAes128GcmSha256, tlsChaCha20Poly1305Sha256]
+  cipherSuites : Array UInt16 :=
+    #[tlsAes256GcmSha384, tlsAes128GcmSha256, tlsChaCha20Poly1305Sha256]
   /-- Send the X25519 share in key_share (X25519 is always in supported_groups).
   With this false and no `p256PublicKey`, key_share is empty, which forces any
   server into a HelloRetryRequest. -/
