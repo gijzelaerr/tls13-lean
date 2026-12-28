@@ -1,15 +1,12 @@
 # tls13-lean
 
-> **Maintained fork.** This is a fork of [pb64-lean/tls13-lean](https://github.com/pb64-lean/tls13-lean)
-> by William Peterson, which was archived on 2026-09-10. It is maintained here under the same
-> Apache-2.0 licence; the original work and its proofs are his, and changes made in this fork are
-> recorded in its commit history and pull requests. Issues and contributions are welcome here.
->
-> Driven by [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus), which needs
-> TLS 1.3 to talk to Siemens S7-1200/1500 PLCs (they negotiate AES-GCM and refuse
-> ChaCha20-Poly1305). `tls13-s7probe` (below) exercises this client against them.
->
-> The status badges below still point at the archived original.
+> [!IMPORTANT]
+> **This fork is no longer maintained. Use [pb64-lean/tls13-lean](https://github.com/pb64-lean/tls13-lean),
+> the canonical repository.** William Peterson un-archived it in December 2026, and everything this fork
+> added for [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean) is now on its `main`: the
+> exporter, the optional Lake build, client-side HelloRetryRequest (including cookie-only retries) and
+> client interop tests against `openssl s_server`. s7commplus-lean depends on upstream. Please open
+> issues and pull requests there; this repository is kept for its history.
 
 [![CI](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/ci.yml) [![Assurance](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml/badge.svg?branch=main)](https://github.com/pb64-lean/tls13-lean/actions/workflows/assurance.yml)
 
